@@ -49,9 +49,8 @@ class RequestBus(
         pending[id] = deferred
         val startedAt = System.currentTimeMillis()
 
-        eventBus.publish(CommandEnvelope(id, cmd))
-
         return try {
+            eventBus.publish(CommandEnvelope(id, cmd, deferred))
             val result = withTimeout(timeoutMs) { deferred.await() }
             if (result is ErrorResponse) {
                 monitor(id, cmd, startedAt, "error: ${result.message}")

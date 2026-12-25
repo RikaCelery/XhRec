@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 object RoomStateRegistry {
 
     class RoomState {
+        @Volatile var platform: String = ""
         @Volatile var status: String = ""
         @Volatile var quality: String = ""
         @Volatile var armed: Boolean = false
@@ -53,7 +54,7 @@ object RoomStateRegistry {
         family(sb, "xhrec_room_info", "A tracked room, with its platform status and quality", "gauge")
         rooms.forEach { (id, room) ->
             sb.appendLine(
-                "xhrec_room_info{roomId=\"$id\",status=\"${escape(room.status)}\"," +
+                "xhrec_room_info{roomId=\"$id\",platform=\"${escape(room.platform)}\",status=\"${escape(room.status)}\"," +
                     "quality=\"${escape(room.quality)}\"} 1"
             )
         }

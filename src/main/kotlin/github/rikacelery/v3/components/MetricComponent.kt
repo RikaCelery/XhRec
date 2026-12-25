@@ -5,7 +5,6 @@ import github.rikacelery.v3.core.EventBus
 import github.rikacelery.v3.core.PipelineMetrics
 import github.rikacelery.v3.core.RoomStateRegistry
 import github.rikacelery.v3.events.*
-import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.HttpConnectionStats
 import github.rikacelery.v3.utils.ModelSchedule
 import kotlinx.coroutines.CoroutineScope
@@ -238,7 +237,7 @@ class MetricComponent(
 
                 is RoomStatusChanged -> {
                     // Record model schedule when room goes live (not offline)
-                    if (!github.rikacelery.v3.data.RoomStatus.isOffline(e.newStatus)) {
+                    if (e.newStatus == "LIVE") {
                         ModelSchedule.record(e.roomId, System.currentTimeMillis())
                     }
                 }
@@ -341,25 +340,7 @@ class MetricComponent(
             sb.appendLine("xhrec_segment_downloaded_current{roomId=\"$roomId\"} ${m.segmentDownloaded.get()}")
         }
 
-        // CDN host duration metrics
         val now = System.currentTimeMillis()
-        val cdnStats = CdnSelector.snapshot()
-        cdnStats.forEach { (host, stat) ->
-            val durLabel = if (stat.estimatedDurationMs.isNaN()) "-1" else stat.estimatedDurationMs.toLong().toString()
-            sb.appendLine("xhrec_cdn_estimated_duration_ms{host=\"$host\",source=\"${stat.estimateSource}\"} $durLabel")
-            sb.appendLine("xhrec_cdn_confidence{host=\"$host\"} ${stat.confidence}")
-            sb.appendLine("xhrec_cdn_total_successes{host=\"$host\"} ${stat.totalSuccesses}")
-            sb.appendLine("xhrec_cdn_total_errors{host=\"$host\"} ${stat.totalErrors}")
-            sb.appendLine("xhrec_cdn_playlist_failures{host=\"$host\"} ${stat.playlistFailures}")
-            sb.appendLine("xhrec_cdn_playlist_cooldown{host=\"$host\"} ${if (stat.playlistCooldownUntil > now) 1 else 0}")
-            sb.appendLine("xhrec_cdn_cooldown{host=\"$host\"} ${if (stat.cooldownUntil > now) 1 else 0}")
-        }
-
-        // Connection-level telemetry for the human-paced clients (playlist / master / preconfig),
-        // which is what separates the two causes of a playlist timeout:
-        //   reused climbing and waitHeadersAvg ≈ the per-attempt timeout -> dead pooled connection
-        //   newConnections climbing and connectAvg high                 -> host/edge is slow to dial
-        // The first is answered by the client eviction, the second by rotating the host.
         val connStats = HttpConnectionStats.snapshot()
         if (connStats.isNotEmpty()) {
             sb.appendLine("# HELP xhrec_http_requests_total Requests observed on a human-paced HTTP client")

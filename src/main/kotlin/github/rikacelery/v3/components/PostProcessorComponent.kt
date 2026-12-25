@@ -1,103 +1,127 @@
 package github.rikacelery.v3.components
 
-import github.rikacelery.v3.core.Actor
 import github.rikacelery.v3.core.EventBus
 import github.rikacelery.v3.events.FileProcessed
 import github.rikacelery.v3.events.FileReady
-import github.rikacelery.v3.events.RecordingStopped
 import github.rikacelery.v3.postprocessors.Processor
 import github.rikacelery.v3.postprocessors.ProcessorCtx
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import java.util.*
+import org.slf4j.LoggerFactory
+import java.util.Hashtable
 import java.util.concurrent.ConcurrentHashMap
 
-sealed interface PostProcessorMsg
-data class OnProcessorEvent(val event: Any) : PostProcessorMsg
-
 class PostProcessorComponent(
-    eventBus: EventBus,
+    private val input: ReceiveChannel<FileReady>,
+    private val eventBus: EventBus,
     parentScope: CoroutineScope,
     maxConcurrency: Int = 4
-) : Actor<PostProcessorMsg>("PostProcessorComponent", eventBus, parentScope) {
-
-    private var processors: List<Processor> = emptyList()
+) {
+    private val logger = LoggerFactory.getLogger("PostProcessorComponent")
+    private val scope = CoroutineScope(
+        parentScope.coroutineContext +
+            SupervisorJob(parentScope.coroutineContext[Job]) +
+            CoroutineName("PostProcessorComponent") +
+            CoroutineExceptionHandler { ctx, t -> logger.error("Unhandled exception in {}", ctx[CoroutineName], t) }
+    )
+    private val workersJob = SupervisorJob(scope.coroutineContext[Job])
+    private val workersScope = CoroutineScope(scope.coroutineContext + workersJob)
     private val semaphore = Semaphore(maxConcurrency)
-    private val rooms = ConcurrentHashMap<Long, RoomProcessor>()
+    private val rooms = ConcurrentHashMap<Long, RoomQueue>()
     val jobs = Hashtable<String, Job>()
 
-    private inner class RoomProcessor {
-        // Post-processing events are small; make the per-room queue unbounded so the
-        // actor loop never blocks on `send`. Global concurrency is still bounded by
-        // `semaphore`, and the per-room consumer processes serially.
+    @Volatile
+    private var processors: List<Processor> = emptyList()
+    private var pumpJob: Job? = null
+
+    private class RoomQueue {
         val channel = Channel<FileReady>(Channel.UNLIMITED)
-        var job: Job? = null
+        var inFlight = 0
     }
 
     fun setProcessors(procs: List<Processor>) {
         processors = procs
     }
 
-    override suspend fun onStart(scope: CoroutineScope) {
-        subscribe<FileReady>(FileReady::class)
-        subscribe<RecordingStopped>(RecordingStopped::class)
-    }
-
-    override suspend fun wrapEvent(event: Any): PostProcessorMsg? = when (event) {
-        is FileReady -> OnProcessorEvent(event)
-        is RecordingStopped -> OnProcessorEvent(event)
-        else -> null
-    }
-
-    override suspend fun handle(msg: PostProcessorMsg) {
-        when (msg) {
-            is OnProcessorEvent -> when (val e = msg.event) {
-                is FileReady -> {
-                    val rp = rooms.getOrPut(e.roomId) { RoomProcessor() }
-                    // ensure the consumer coroutine is running
-                    if (rp.job == null || rp.job?.isCompleted == true) {
-                        rp.job = scope.launch {
-                            for (event in rp.channel) {
-                                val trackJob = scope.launch {
-                                    semaphore.withPermit {
-                                        try {
-                                            logger.info("processing {}", event.file)
-                                            processFile(event)
-                                            logger.info("process ok {}", event.file)
-                                        } catch (ex: CancellationException) {
-                                            throw ex
-                                        } catch (ex: Exception) {
-                                            logger.error("processFile failed: {}", ex.message, ex)
+    fun start() {
+        check(pumpJob == null) { "PostProcessorComponent already started" }
+        val done = Channel<Long>(Channel.UNLIMITED)
+        pumpJob = scope.launch {
+            try {
+                while (true) {
+                    val keepGoing = select {
+                        input.onReceiveCatching { result ->
+                            val file = result.getOrNull() ?: return@onReceiveCatching false
+                            val rp = rooms.getOrPut(file.roomId) {
+                                RoomQueue().also { q ->
+                                    workersScope.launch {
+                                        for (event in q.channel) {
+                                            val trackJob = workersScope.launch {
+                                                semaphore.withPermit {
+                                                    try {
+                                                        logger.info("processing {}", event.file)
+                                                        processFile(event)
+                                                        logger.info("process ok {}", event.file)
+                                                    } catch (ex: CancellationException) {
+                                                        throw ex
+                                                    } catch (ex: Exception) {
+                                                        logger.error("processFile failed: {}", ex.message, ex)
+                                                    }
+                                                }
+                                            }
+                                            val key = event.file.toString()
+                                            jobs[key] = trackJob
+                                            trackJob.invokeOnCompletion { jobs.remove(key) }
+                                            try {
+                                                trackJob.join()
+                                            } finally {
+                                                done.trySend(event.roomId)
+                                            }
                                         }
                                     }
                                 }
-                                val key = event.file.toString()
-                                jobs[key] = trackJob
-                                trackJob.invokeOnCompletion { jobs.remove(key) }
-                                trackJob.join()
                             }
+                            rp.inFlight++
+                            val sent = rp.channel.trySend(file)
+                            if (sent.isFailure) {
+                                rp.inFlight--
+                                logger.error("roomId={} postprocessor queue closed, dropping FileReady: {}", file.roomId, file.file)
+                            }
+                            true
+                        }
+                        done.onReceive { roomId ->
+                            val rp = rooms[roomId]
+                            if (rp != null && --rp.inFlight <= 0) {
+                                rooms.remove(roomId)
+                                rp.channel.close()
+                            }
+                            true
                         }
                     }
-                    val sent = rp.channel.trySend(e)
-                    if (sent.isFailure) {
-                        logger.error("roomId={} postprocessor queue closed, dropping FileReady: {}", e.roomId, e.file)
-                    }
+                    if (!keepGoing) break
                 }
-
-                is RecordingStopped -> {
-                    val rp = rooms.remove(e.roomId) ?: return
-                    // Close, never join: closing lets the consumer drain the remaining files and
-                    // exit on its own. Joining here suspended the actor loop for as long as
-                    // post-processing took (ffmpeg can run for minutes), which stalled FileReady
-                    // routing for every other room.
-                    rp.channel.close()
+                rooms.values.forEach { it.channel.close() }
+                rooms.clear()
+                if (scope.isActive) {
+                    workersJob.children.toList().joinAll()
                 }
-
-                else -> {}
+            } finally {
+                done.close()
             }
         }
+    }
+
+    suspend fun close() {
+        pumpJob?.join()
+        scope.cancel()
+    }
+
+    fun stop() {
+        scope.cancel()
     }
 
     private suspend fun processFile(event: FileReady) {

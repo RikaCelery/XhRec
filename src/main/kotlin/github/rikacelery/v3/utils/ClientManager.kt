@@ -49,11 +49,6 @@ object ClientManager {
         if (stream) ConnectionPool(4, 30, TimeUnit.SECONDS)
         else ConnectionPool(16, 5, TimeUnit.MINUTES)
 
-    /**
-     * http1=true forces HTTP/1.1 — required for the stripchat.com WAF: its HTTP/2
-     * fingerprint check rejects OkHttp (non-browser h2), while HTTP/1.1 + browser
-     * navigation headers passes. CDN clients (doppiocdn.org) keep HTTP/2.
-     */
     private fun clientDirect(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient {
         val stream = isStreamKey(key)
         // Created once and captured: Ktor derives a separate OkHttpClient per request-timeout
@@ -159,26 +154,7 @@ object ClientManager {
             }
             constantDelay(300)
         }
-        install(DefaultRequest.Plugin) {
-            headers {
-                append(
-                    HttpHeaders.Accept,
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
-                )
-                append(
-                    HttpHeaders.UserAgent,
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0"
-                )
-                append(HttpHeaders.AcceptLanguage, "en,zh-CN;q=0.9,zh;q=0.8")
-                append(HttpHeaders.Connection, "keep-alive")
-                // browser navigation fingerprint — required by the stripchat WAF on HTTP/1.1
-                append("Sec-Fetch-Dest", "document")
-                append("Sec-Fetch-Mode", "navigate")
-                append("Sec-Fetch-Site", "none")
-                append("Sec-Fetch-User", "?1")
-                append("Upgrade-Insecure-Requests", "1")
-            }
-        }
+
     }
 
     fun getClient(key: String): HttpClient = getClient(key, http1 = false)
