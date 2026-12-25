@@ -1,0 +1,165 @@
+package github.rikacelery.v3.platforms.xhamsterlive
+
+import github.rikacelery.v3.platform.AccountRef
+import github.rikacelery.v3.platform.PlatformId
+import kotlinx.serialization.json.*
+import org.slf4j.LoggerFactory
+import java.io.File
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+val XHAMSTERLIVE_PLATFORM_ID = PlatformId("xhamsterlive")
+
+data class XHamsterLiveHosts(
+    val platformHosts: List<String> = DEFAULT_PLATFORM_HOSTS,
+    val webSocketHosts: List<String> = DEFAULT_WS_HOSTS,
+    val hlsMasterHost: String = DEFAULT_HLS_MASTER_HOST,
+    val hlsHosts: List<String> = DEFAULT_HLS_HOSTS,
+    val thumbHost: String = DEFAULT_THUMB_HOST
+) {
+    init {
+        require(platformHosts.isNotEmpty()) { "platformHosts must not be empty" }
+        require(webSocketHosts.isNotEmpty()) { "webSocketHosts must not be empty" }
+        require(hlsMasterHost.isNotBlank()) { "hlsMasterHost must not be blank" }
+        require(hlsHosts.isNotEmpty()) { "hlsHosts must not be empty" }
+        require(thumbHost.isNotBlank()) { "thumbHost must not be blank" }
+    }
+
+    companion object {
+        val DEFAULT_PLATFORM_HOSTS = listOf("xhamsterlive.com", "stripchat.com")
+        val DEFAULT_WS_HOSTS = listOf("websocket-v6.xhamsterlive.com")
+        const val DEFAULT_HLS_MASTER_HOST = "edge-hls.doppiocdn.org"
+        val DEFAULT_HLS_HOSTS = listOf("media-hls.doppiocdn.org")
+        const val DEFAULT_THUMB_HOST = "img.doppiocdn.org"
+
+        val DEFAULT = XHamsterLiveHosts()
+
+        private fun sanitizeList(values: List<String>?): List<String> =
+            values.orEmpty().mapNotNull { it.trim().trimEnd('/').takeIf(String::isNotEmpty) }.distinct()
+
+        fun sanitize(raw: XHamsterLiveHosts): XHamsterLiveHosts = XHamsterLiveHosts(
+            platformHosts = sanitizeList(raw.platformHosts).ifEmpty { DEFAULT_PLATFORM_HOSTS },
+            webSocketHosts = sanitizeList(raw.webSocketHosts).ifEmpty { DEFAULT_WS_HOSTS },
+            hlsMasterHost = raw.hlsMasterHost.trim().trimEnd('/').ifEmpty { DEFAULT_HLS_MASTER_HOST },
+            hlsHosts = sanitizeList(raw.hlsHosts).ifEmpty { DEFAULT_HLS_HOSTS },
+            thumbHost = raw.thumbHost.trim().trimEnd('/').ifEmpty { DEFAULT_THUMB_HOST }
+        )
+
+        fun fromJson(json: JsonObject): XHamsterLiveHosts {
+            fun strList(key: String): List<String>? =
+                (json[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            return sanitize(
+                XHamsterLiveHosts(
+                    platformHosts = strList("platformHosts") ?: DEFAULT_PLATFORM_HOSTS,
+                    webSocketHosts = strList("webSocketHosts") ?: DEFAULT_WS_HOSTS,
+                    hlsMasterHost = (json["hlsMasterHost"] as? JsonPrimitive)?.contentOrNull ?: DEFAULT_HLS_MASTER_HOST,
+                    hlsHosts = strList("hlsHosts") ?: DEFAULT_HLS_HOSTS,
+                    thumbHost = (json["thumbHost"] as? JsonPrimitive)?.contentOrNull ?: DEFAULT_THUMB_HOST
+                )
+            )
+        }
+    }
+}
+
+data class XHamsterLiveAccount(
+    val id: String,
+    val userId: Long,
+    val username: String,
+    val cookie: String
+) {
+    init {
+        require(id.isNotBlank()) { "account id must not be blank" }
+    }
+
+    fun ref(): AccountRef = AccountRef(XHAMSTERLIVE_PLATFORM_ID, id)
+
+    override fun toString(): String = "XHamsterLiveAccount(id=$id, userId=$userId, username=$username)"
+}
+
+data class XHamsterLiveAccessPolicy(
+    val recordPublic: Boolean = true,
+    val recordFreeSpy: Boolean = true,
+    val autoPayTicket: Boolean = false,
+    val autoPaySpy: Boolean = false
+) {
+    companion object {
+        private val ALLOWED_KEYS = setOf("recordPublic", "recordFreeSpy", "autoPayTicket", "autoPaySpy")
+
+        fun validate(policy: JsonObject) {
+            for ((key, value) in policy) {
+                require(key in ALLOWED_KEYS) { "Unsupported xhamsterlive access policy key: $key" }
+                val primitive = value as? JsonPrimitive
+                require(primitive != null && !primitive.isString && primitive.booleanOrNull != null) {
+                    "xhamsterlive access policy '$key' must be a boolean"
+                }
+            }
+        }
+
+        fun fromJson(policy: JsonObject): XHamsterLiveAccessPolicy {
+            validate(policy)
+            fun bool(key: String, default: Boolean): Boolean =
+                (policy[key] as? JsonPrimitive)?.booleanOrNull ?: default
+            return XHamsterLiveAccessPolicy(
+                recordPublic = bool("recordPublic", true),
+                recordFreeSpy = bool("recordFreeSpy", true),
+                autoPayTicket = bool("autoPayTicket", false),
+                autoPaySpy = bool("autoPaySpy", false)
+            )
+        }
+    }
+}
+
+data class XHamsterLiveConfig(
+    val hosts: XHamsterLiveHosts = XHamsterLiveHosts.DEFAULT,
+    val streamAuthKey: String = DEFAULT_PKEY,
+    val decryptKeys: Map<String, String> = DEFAULT_DECRYPT_KEYS,
+    val accounts: List<XHamsterLiveAccount> = emptyList(),
+    val spyTokenPollDelay: Duration = 500.milliseconds,
+    val spyTokenPollRetryDelay: Duration = 2.seconds,
+    val spyTokenPollAttempts: Int = 4
+) {
+    companion object {
+        private val logger = LoggerFactory.getLogger(XHamsterLiveConfig::class.java)
+        const val DEFAULT_PKEY = "Fq6m2TO2ZeBkRPm9"
+        const val DEFAULT_DECRYPT_KEY = "YzWScuyQRGAGcxx1KIJmiQ7BY9Vi35ftwLqUOVO8uoo="
+        val DEFAULT_DECRYPT_KEYS: Map<String, String> = mapOf(DEFAULT_PKEY to DEFAULT_DECRYPT_KEY)
+
+        fun fromJson(json: JsonObject): XHamsterLiveConfig {
+            val hosts = XHamsterLiveHosts.fromJson(json)
+            val pkey = (json["streamAuthKey"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf(String::isNotBlank) ?: DEFAULT_PKEY
+            val keys = LinkedHashMap<String, String>(DEFAULT_DECRYPT_KEYS)
+            (json["decryptKeys"] as? JsonObject)?.forEach { (k, v) ->
+                (v as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)?.let { keys[k] = it }
+            }
+            val accounts = (json["accounts"] as? JsonArray)?.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                val userId = (obj["userId"] as? JsonPrimitive)?.longOrNull ?: 0L
+                val username = (obj["username"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val cookie = (obj["cookie"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                XHamsterLiveAccount(id, userId, username, cookie)
+            }.orEmpty()
+            return XHamsterLiveConfig(
+                hosts = hosts,
+                streamAuthKey = pkey,
+                decryptKeys = keys,
+                accounts = accounts
+            )
+        }
+
+        fun fromEnvOrFile(
+            path: String = System.getenv("XHREC_XHLIVE_CONFIG")?.takeIf(String::isNotBlank) ?: "xhamsterlive.json"
+        ): XHamsterLiveConfig {
+            val file = File(path)
+            if (!file.exists()) return XHamsterLiveConfig()
+            return try {
+                fromJson(Json.parseToJsonElement(file.readText()).jsonObject)
+            } catch (e: Exception) {
+                logger.warn("Failed to load xhamsterlive config from {}: {}", path, e.javaClass.simpleName)
+                XHamsterLiveConfig()
+            }
+        }
+    }
+}

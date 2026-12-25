@@ -1,0 +1,226 @@
+package github.rikacelery.v3.platforms.xhamsterlive
+
+import github.rikacelery.v3.exceptions.DeletedException
+import github.rikacelery.v3.exceptions.ModelNotFoundException
+import github.rikacelery.v3.exceptions.RenameException
+import github.rikacelery.v3.utils.*
+import io.ktor.client.call.body
+import io.ktor.client.plugins.ClientRequestException
+import io.ktor.client.request.*
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.*
+import org.slf4j.LoggerFactory
+
+private val RENAME_REGEX = Regex("Model has new name: newName=(.*)")
+private const val FREE_SPYING = "freeSpying"
+private const val BROWSER_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+private fun JsonElement.primitiveText(name: String): String? =
+    ((this as? JsonObject)?.get(name) as? JsonPrimitive)?.contentOrNull
+
+internal fun throwBroadcast404(body: String): Nothing {
+    val reason = runCatching { Json.parseToJsonElement(body).String("description") }.getOrNull()
+        ?: throw IllegalStateException("request api failed")
+    when {
+        reason.matches(RENAME_REGEX) -> throw RenameException(RENAME_REGEX.find(reason)!!.groupValues[1])
+        reason == "model already deleted" -> throw DeletedException()
+        else -> throw ModelNotFoundException(reason)
+    }
+}
+
+class XHamsterLiveApiClient(
+    private val hosts: XHamsterLiveHosts,
+    private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
+    private val baseUrlBuilder: (String) -> String = { host -> "https://$host" },
+    private val thumbUrlBuilder: (String, Long, String) -> String = { host, ts, id ->
+        "https://$host/thumbs/$ts/$id"
+    },
+    private val clientKeyPrefix: String = "xhlive"
+) {
+    private val logger = LoggerFactory.getLogger(XHamsterLiveApiClient::class.java)
+    private val failover = HostFailover(hosts.platformHosts)
+    private val apiKey = "${clientKeyPrefix}_api"
+    private val thumbKey = "${clientKeyPrefix}_thumb"
+    private val apiClient by lazy { httpClientProvider.proxied(apiKey, http1 = true, expectSuccess = false) }
+    private val thumbClient by lazy { httpClientProvider.direct(thumbKey, expectSuccess = false) }
+
+    private fun is4xx(e: Throwable): Boolean =
+        e is ClientRequestException && e.response.status.value in 400..499
+
+    private fun apiUrl(host: String, path: String): String =
+        baseUrlBuilder(host.trim().trimEnd('/')).trimEnd('/') + "/" + path.trimStart('/')
+
+    private suspend fun <T> withHostFallback(
+        stopIf: (Throwable) -> Boolean = { false },
+        block: suspend (String) -> T
+    ): T {
+        var lastErr: Throwable? = null
+        val tried = HashSet<String>()
+        repeat(failover.hosts.size.coerceAtLeast(1)) {
+            val host = failover.currentHost() ?: throw IllegalStateException("no platform host configured")
+            if (!tried.add(host)) return@repeat
+            try {
+                val result = block(host)
+                failover.markSuccess(host)
+                return result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (stopIf(e)) throw e
+                lastErr = e
+                logger.warn("xhamsterlive host {} request failed: {}", host, e.javaClass.simpleName)
+                failover.markFailure(host)
+            }
+        }
+        throw lastErr ?: IllegalStateException("no platform host available")
+    }
+
+    private suspend fun ensure2xx(host: String, response: HttpResponse): HttpResponse {
+        val status = response.status.value
+        if (status !in 200..299) {
+            val msg = "HTTP $status from $host"
+            if (status in 400..499) throw ClientRequestException(response, msg)
+            throw IllegalStateException(msg)
+        }
+        return response
+    }
+
+    suspend fun fetchGuestWsToken(): String {
+        val response = withHostFallback { host ->
+            withRetry(3) {
+                ensure2xx(host, apiClient.get(apiUrl(host, "api/front/v3/config/initial")))
+            }
+        }
+        return Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            .PathSingle("initial.client.websocket.token").asString()
+    }
+
+    suspend fun fetchInitial(cookie: String): JsonObject {
+        val response = withHostFallback { host ->
+            withRetry(3) {
+                ensure2xx(host, apiClient.get(apiUrl(host, "api/front/v3/config/initial")) {
+                    if (cookie.isNotEmpty()) header("Cookie", cookie)
+                })
+            }
+        }
+        return Json.parseToJsonElement(response.bodyAsText()).jsonObject
+    }
+
+    suspend fun fetchUserFromCookie(cookie: String, accountId: String = "account"): XHamsterLiveAccount {
+        val userData = fetchInitial(cookie).PathSingle("initial.client.user")
+        return XHamsterLiveAccount(
+            id = accountId,
+            userId = userData.Long("id"),
+            username = userData.String("username"),
+            cookie = cookie
+        )
+    }
+
+    suspend fun fetchRoomIdBySlug(slug: String): Long {
+        val response = withHostFallback(stopIf = { it is ModelNotFoundException }) { host ->
+            withRetry(3, stopIf = { it is ModelNotFoundException || is4xx(it) }) {
+                val res = apiClient.get(apiUrl(host, "api/front/users/user-ids/$slug"))
+                if (res.status == HttpStatusCode.NotFound) {
+                    throw ModelNotFoundException("Model not found: $slug")
+                }
+                ensure2xx(host, res)
+            }
+        }
+        return Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            .PathSingleOrNull("id")?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
+            ?.toLongOrNull()
+            ?: throw ModelNotFoundException("no id for model $slug")
+    }
+
+    suspend fun fetchBroadcastInfo(modelId: String): JsonObject {
+        val domainBusiness: (Throwable) -> Boolean = {
+            it is RenameException || it is DeletedException || it is ModelNotFoundException
+        }
+        val noRetry: (Throwable) -> Boolean = { domainBusiness(it) || is4xx(it) }
+        return withHostFallback(stopIf = domainBusiness) { host ->
+            withRetry(3, stopIf = noRetry) {
+                val response = apiClient.get(apiUrl(host, "api/front/v2/broadcasts/$modelId"))
+                val body = response.bodyAsText()
+                val status = response.status.value
+                when {
+                    status in 200..299 -> Json.parseToJsonElement(body).jsonObject
+                    status == 404 -> throwBroadcast404(body)
+                    status in 400..499 -> throw ClientRequestException(response, "HTTP $status from $host")
+                    else -> throw IllegalStateException("HTTP $status from $host")
+                }
+            }
+        }
+    }
+
+    suspend fun fetchCamInfo(modelId: String, cookie: String = ""): JsonObject {
+        val response = withHostFallback { host ->
+            withRetry(3, stopIf = ::is4xx) {
+                ensure2xx(host, apiClient.get(apiUrl(host, "api/front/v2/models/$modelId/cam")) {
+                    if (cookie.isNotEmpty()) header("Cookie", cookie)
+                })
+            }
+        }
+        return Json.parseToJsonElement(response.bodyAsText()).jsonObject
+    }
+
+    fun camModelToken(cam: JsonObject): String? =
+        (cam.PathSingleOrNull("cam.modelToken") as? JsonPrimitive)?.contentOrNull?.ifBlank { null }
+
+    fun freeSpyVerdict(cam: JsonObject): FreeSpyVerdict {
+        val subscription = cam.PathSingleOrNull("cam.userFanClub.subscription")
+        if (subscription == null || subscription is JsonNull) return FreeSpyVerdict.NoSubscription
+        if (subscription.primitiveText("status") != "active") return FreeSpyVerdict.SubscriptionInactive
+        val tier = subscription.primitiveText("tier").orEmpty()
+        val benefits = cam.PathSingleOrNull("cam.userFanClub.benefits") as? JsonArray
+            ?: return FreeSpyVerdict.NoBenefit
+        val benefit = benefits.firstOrNull { (it as? JsonObject)?.primitiveText("id") == FREE_SPYING }
+            ?: return FreeSpyVerdict.NoBenefit
+        if (tier.isBlank()) return FreeSpyVerdict.BenefitInactive
+        val active = (benefit.PathSingleOrNull("tiers.$tier.isActive") as? JsonPrimitive)?.booleanOrNull == true
+        return if (active) FreeSpyVerdict.Granted else FreeSpyVerdict.BenefitInactive
+    }
+
+    suspend fun requestSpyShow(modelId: String, account: XHamsterLiveAccount): Boolean {
+        val initial = fetchInitial(account.cookie)
+        val csrfToken = initial.PathSingle("initial.client.csrfToken").asString()
+        val csrfTimestamp = initial.PathSingle("initial.client.csrfTimestamp").asString()
+        val response = withHostFallback { host ->
+            withRetry(3) {
+                val res = apiClient.put(
+                    apiUrl(host, "api/front/show/models/$modelId/viewers/${account.userId}/spy?source=proposePrivate")
+                ) {
+                    header("Cookie", account.cookie)
+                    contentType(ContentType.Application.Json)
+                    setBody(buildJsonObject {
+                        put("csrfToken", csrfToken)
+                        put("csrfTimestamp", csrfTimestamp)
+                    }.toString())
+                }
+                if (res.status.value >= 500) throw IllegalStateException("HTTP ${res.status.value} from $host")
+                res
+            }
+        }
+        return response.status.value in 200..299
+    }
+
+    suspend fun fetchThumbnail(snapshotTimestamp: Long, modelId: String): ByteArray? {
+        val url = thumbUrlBuilder(hosts.thumbHost, snapshotTimestamp, modelId)
+        val response = thumbClient.get(url) {
+            header(HttpHeaders.UserAgent, BROWSER_UA)
+        }
+        if (response.status.value !in 200..299) return null
+        return response.body<ByteArray>().takeIf { it.isNotEmpty() }
+    }
+
+    fun close() {
+        httpClientProvider.evict(apiKey)
+        httpClientProvider.evict(thumbKey)
+    }
+}
