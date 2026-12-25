@@ -214,7 +214,7 @@ class SchedulerComponent(
                 if (changed || configChanged || msg.force || retryFailed) {
                     entry.consecutiveRefreshes = 0
                 }
-                if (changed || !msg.room.armed) {
+                if (changed || !msg.room.armed || before.quality != after.quality) {
                     entry.checkpoint = null
                     entry.preserveCursor = false
                 }

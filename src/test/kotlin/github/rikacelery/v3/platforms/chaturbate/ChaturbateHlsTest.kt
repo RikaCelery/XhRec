@@ -1,0 +1,137 @@
+package github.rikacelery.v3.platforms.chaturbate
+
+import github.rikacelery.v3.platform.*
+import org.junit.jupiter.api.Test
+import kotlin.test.*
+
+class ChaturbateHlsTest {
+    @Test
+    fun `parseMaster parses relative and absolute variants and selectVariant picks expected quality`() {
+        val masterText = """
+            #EXTM3U
+            #EXT-X-VERSION:6
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480,FRAME-RATE=30.000
+            chunklist_w1_480p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080,FRAME-RATE=60.000
+            https://edge.example/1080p60.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,FRAME-RATE=30.000
+            chunklist_w1_720p.m3u8
+        """.trimIndent()
+        assertTrue(ChaturbateHls.isMasterPlaylist(masterText))
+        val master = ChaturbateHls.parseMaster(masterText, "https://edge.example/live/playlist.m3u8")
+        assertEquals(3, master.variants.size)
+        assertEquals("https://edge.example/live/chunklist_w1_480p.m3u8", master.variants[0].url)
+        assertEquals("1080p60", ChaturbateHls.selectVariant(master, "highest")?.name)
+        assertEquals("720p", ChaturbateHls.selectVariant(master, "720p")?.name)
+        assertEquals("480p", ChaturbateHls.selectVariant(master, "540p")?.name)
+        assertEquals("1080p60", ChaturbateHls.selectVariant(master, "1080p59")?.name)
+    }
+
+    @Test
+    fun `parseMedia parses fMP4 CMAF playlist ignores LL-HLS parts and tracks mid-playlist init`() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:4
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-DISCONTINUITY-SEQUENCE:2
+            #EXT-X-MAP:URI="init_a.m4s"
+            #EXT-X-PART:DURATION=0.5,URI="seg_100_p0.m4s"
+            #EXTINF:4.0,
+            seg_100.m4s
+            #EXT-X-DISCONTINUITY
+            #EXT-X-MAP:URI="init_b.m4s"
+            #EXTINF:4.0,
+            seg_101.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        assertFalse(ChaturbateHls.isMasterPlaylist(playlist))
+        val parsed = ChaturbateHls.parseMedia(playlist, "https://edge.example/live/playlist_sfm4s.m3u8")
+        assertEquals("mp4", parsed.containerExtension)
+        assertEquals(100L, parsed.mediaSequence)
+        assertEquals(2L, parsed.discontinuitySequence)
+        assertTrue(parsed.ended)
+        assertEquals(2, parsed.segments.size)
+        assertEquals(100L, parsed.segments[0].sequence)
+        assertEquals("https://edge.example/live/init_a.m4s", parsed.segments[0].initUrl)
+        assertEquals(2L, parsed.segments[0].discontinuitySeq)
+        assertEquals(101L, parsed.segments[1].sequence)
+        assertEquals("https://edge.example/live/init_b.m4s", parsed.segments[1].initUrl)
+        assertEquals(3L, parsed.segments[1].discontinuitySeq)
+    }
+
+    @Test
+    fun `parseMedia detects MPEG-TS container when no map or m4s is present`() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-MEDIA-SEQUENCE:50
+            #EXTINF:4.0,
+            media_50.ts
+            #EXTINF:4.0,
+            media_51.ts
+        """.trimIndent()
+        val parsed = ChaturbateHls.parseMedia(playlist, "https://edge.example/live/playlist.m3u8")
+        assertEquals("ts", parsed.containerExtension)
+        assertFalse(parsed.ended)
+        assertNull(parsed.segments[0].initUrl)
+        assertEquals(listOf(50L, 51L), parsed.segments.map { it.sequence })
+    }
+
+    @Test
+    fun `isLlHlsUrl detects LL-HLS paths and skips CMAF rewrite`() {
+        val edgeLlHls = "https://edge1.live.mmcdn.com/v1/edge/streams/origin.someone.abc/llhls.m3u8?token=x"
+        val directLlHls = "https://edge.example/live/llhls.m3u8"
+        val standard = "https://edge1.live.mmcdn.com/live-hls/amlst:a/playlist.m3u8"
+
+        assertTrue(ChaturbateHls.isLlHlsUrl(edgeLlHls))
+        assertTrue(ChaturbateHls.isLlHlsUrl(directLlHls))
+        assertFalse(ChaturbateHls.isLlHlsUrl(standard))
+
+        assertNull(ChaturbateHls.cmafFallbackUrl(edgeLlHls))
+        assertNull(ChaturbateHls.cmafFallbackUrl(directLlHls))
+    }
+
+    @Test
+    fun `cmafFallbackUrl transforms legacy live paths to live-c-fhls`() {
+        val legacy = "https://edge-hls.doppiocdn.com/live-hls/amlst:alice/playlist.m3u8"
+        assertEquals(
+            "https://edge-hls.doppiocdn.com/live-c-fhls/amlst:alice/playlist_sfm4s.m3u8",
+            ChaturbateHls.cmafFallbackUrl(legacy)
+        )
+        assertEquals(
+            "https://edge.example/live-c-fhls/amlst:alice/playlist_sfm4s.m3u8",
+            ChaturbateHls.cmafFallbackUrl("https://edge.example/live-edge/amlst:alice/playlist.m3u8")
+        )
+        assertEquals(
+            "https://edge.example/live-c-fhls/amlst:alice/playlist_sfm4s.m3u8",
+            ChaturbateHls.cmafFallbackUrl("https://edge.example/live-fhls/amlst:alice/playlist.m3u8")
+        )
+        assertNull(ChaturbateHls.cmafFallbackUrl("https://edge.example/other/playlist_sfm4s.m3u8"))
+    }
+
+    @Test
+    fun `positioning compares sequences and aligns successor gap and unknown`() {
+        val ch = ChannelKey(CHATURBATE_PLATFORM_ID, "alice")
+        val t1 = TimelineKey(EpisodeKey(ch, "public-1"), "720p:0")
+        val t2 = TimelineKey(EpisodeKey(ch, "public-2"), "720p:0")
+        fun unit(n: Int, t: TimelineKey = t1) = MediaUnit(ResourceRef("s$n"), MediaPosition(t, n.toString()))
+
+        assertEquals(PositionOrder.BEFORE, ChaturbatePositioning.compare(MediaPosition(t1, "9"), MediaPosition(t1, "10")))
+        assertEquals(PositionOrder.EQUAL, ChaturbatePositioning.compare(MediaPosition(t1, "10"), MediaPosition(t1, "10")))
+        assertEquals(PositionOrder.AFTER, ChaturbatePositioning.compare(MediaPosition(t1, "11"), MediaPosition(t1, "10")))
+        assertEquals(PositionOrder.INCOMPARABLE, ChaturbatePositioning.compare(MediaPosition(t1, "10"), MediaPosition(t2, "10")))
+
+        assertEquals(
+            Alignment.Successor(MediaPosition(t1, "10")),
+            ChaturbatePositioning.align(MediaPosition(t1, "9"), MediaWindow(listOf(unit(9), unit(10))))
+        )
+        assertIs<Alignment.Gap>(
+            ChaturbatePositioning.align(MediaPosition(t1, "9"), MediaWindow(listOf(unit(9), unit(11))))
+        )
+        assertEquals(
+            Alignment.Unknown,
+            ChaturbatePositioning.align(MediaPosition(t1, "10"), MediaWindow(listOf(unit(9), unit(10))))
+        )
+    }
+}
