@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -45,7 +46,7 @@ func (f *ffmpegProcess) stop() {
 	<-f.exited
 }
 
-func startFFmpeg(opts options) (*ffmpegProcess, error) {
+func startFFmpeg(opts options, output io.Writer, stderr io.Writer) (*ffmpegProcess, error) {
 	videoRead, videoWrite, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("create video pipe: %w", err)
@@ -88,8 +89,11 @@ func startFFmpeg(opts options) (*ffmpegProcess, error) {
 		"pipe:1",
 	}
 	cmd := exec.Command(opts.ffmpegPath, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = output
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	cmd.Stderr = stderr
 	cmd.ExtraFiles = []*os.File{videoRead, audioRead}
 	if err := cmd.Start(); err != nil {
 		videoRead.Close()

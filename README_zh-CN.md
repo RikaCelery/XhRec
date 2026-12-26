@@ -143,15 +143,16 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 
 ### ManyVids RTC 适配器
 
-`platform-framework` 注册了 `manyvids` 平台。它启动独立的 Go 代理
-[`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md)，由代理使用 **Agora 官方
-Server Gateway Go SDK** 加入公开频道并接收媒体，再经 ffmpeg 输出标准 MPEG-TS
-（H.264/AAC）交给 `ContinuousDriver` 写成 `.ts` 原始归档。该链路不使用浏览器、
-MediaRecorder、Node.js 或 Java 运行时。构建需要 Go ≥ 1.21 和 Agora native SDK；
-配置从 `manyvids.json` 或 `XHREC_MANYVIDS_CONFIG` 读取。连续 RTC 源要求房间通过
+`platform-framework` 注册了 `manyvids` 平台。ManyVids 代理是**独立部署的常驻 Go
+HTTP daemon 容器**（见 [`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md)），
+不在 XhRec 镜像内，也不由 XhRec 启动。daemon 使用 **Agora 官方 Server Gateway
+Go SDK** 接收公开频道媒体，经 ffmpeg 输出标准 MPEG-TS（H.264/AAC）；XhRec 的
+`ManyVidsRtcDriver` 通过 HTTP chunked 拉流，把它作为 `ContinuousDriver` 写成 `.ts`
+原始归档。XhRec 侧只需配置 `proxyBaseUrl`、可选 `apiToken` 等 HTTP 参数（
+`manyvids.json` 或 `XHREC_MANYVIDS_CONFIG`）。连续 RTC 源要求房间通过
 `POST /settings?id=<id>` 允许 `allowedCuts=["RECONNECT"]` 与
 `allowedOutputs=["RAW_ARCHIVE"]`（默认 HLS 要求不会接受连续源）。目前仅支持公开访客
-房间，不处理私有/付费入场。架构、构建、配置、协议/容器限制见
+房间，不处理私有/付费入场。HTTP API、独立 Docker 构建、配置和限制见
 [`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md)。
 
 ### users.txt

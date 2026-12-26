@@ -38,7 +38,7 @@ class ManyVidsAdapter(
     private val config: ManyVidsConfig,
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
     baseUrlBuilder: (String) -> String = { host -> "https://$host" },
-    private val rtcLauncher: ManyVidsRtcStreamLauncher = DefaultManyVidsRtcStreamLauncher(config),
+    private val rtcLauncher: ManyVidsRtcStreamLauncher = HttpProxyManyVidsRtcStreamLauncher(config),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) : PlatformAdapter {

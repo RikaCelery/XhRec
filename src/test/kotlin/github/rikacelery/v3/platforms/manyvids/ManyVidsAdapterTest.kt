@@ -35,7 +35,11 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
+import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.ServiceLoader
+import com.sun.net.httpserver.HttpServer
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
 
@@ -100,34 +104,28 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `config parses proxy options and rejects invalid values`() {
+    fun `config parses daemon endpoint options and rejects invalid values`() {
         val config = ManyVidsConfig.fromJson(buildJsonObject {
             put("platformHosts", kotlinx.serialization.json.buildJsonArray {
                 add(kotlinx.serialization.json.JsonPrimitive("www.manyvids.com"))
                 add(kotlinx.serialization.json.JsonPrimitive("www.manyvids.com"))
             })
-            put("proxyPath", "/app/tools/manyvids-proxy/bin/manyvids-proxy")
-            put("ffmpegPath", "/usr/local/bin/ffmpeg")
-            put("preset", "ultrafast")
-            put("videoBitrate", 2500000)
-            put("audioBitrate", 96000)
-            put("startTimeoutSeconds", 12)
-            put("idleTimeoutSeconds", 7)
+            put("proxyBaseUrl", "http://127.0.0.1:18091")
+            put("apiToken", "secret-token")
+            put("connectTimeoutSeconds", 7)
+            put("requestTimeoutSeconds", 17)
             put("cacheTtlMs", 0)
-            put("verboseProxy", true)
+            put("streamBufferBytes", 32768)
         })
         assertEquals(listOf("www.manyvids.com"), config.platformHosts)
-        assertEquals("/app/tools/manyvids-proxy/bin/manyvids-proxy", config.proxyPath)
-        assertEquals("/usr/local/bin/ffmpeg", config.ffmpegPath)
-        assertEquals("ultrafast", config.preset)
-        assertEquals(2_500_000, config.videoBitrate)
-        assertEquals(96_000, config.audioBitrate)
-        assertEquals(12, config.startTimeoutSeconds)
-        assertEquals(7, config.idleTimeoutSeconds)
+        assertEquals("http://127.0.0.1:18091", config.proxyBaseUrl)
+        assertEquals("secret-token", config.apiToken)
+        assertEquals(7, config.connectTimeoutSeconds)
+        assertEquals(17, config.requestTimeoutSeconds)
         assertEquals(0L, config.cacheTtlMs)
-        assertTrue(config.verboseProxy)
-        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(preset = "") }
-        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(idleTimeoutSeconds = -1) }
+        assertEquals(32768, config.streamBufferBytes)
+        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(proxyBaseUrl = "not-a-url") }
+        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(connectTimeoutSeconds = 0) }
         assertFailsWith<IllegalArgumentException> { ManyVidsConfig(platformHosts = listOf("https://www.manyvids.com")) }
     }
 
@@ -271,48 +269,62 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `proxy command forwards native SDK proxy config without browser tooling`() {
-        val config = ManyVidsConfig(
-            proxyPath = "/app/tools/manyvids-proxy/bin/manyvids-proxy",
-            ffmpegPath = "/opt/ffmpeg",
-            preset = "ultrafast",
-            videoBitrate = 2_500_000,
-            audioBitrate = 96_000,
-            startTimeoutSeconds = 12,
-            idleTimeoutSeconds = 7,
-            verboseProxy = true
-        )
-        val command = DefaultManyVidsRtcStreamLauncher(config)
-            .command(ManyVidsRoom("abbymora", "Abbymora", "ONLINE", "PUBLIC"))
-        assertEquals("/app/tools/manyvids-proxy/bin/manyvids-proxy", command[0])
-        assertTrue(command.contains("--stdout"))
-        assertTrue(command.contains("--stop-on-stdin-eof"))
-        assertTrue(command.contains("--verbose"))
-        assertFalse(command.any { it.contains("node") || it.contains("chrome") || it.contains(".mjs") })
-        assertEquals("https://www.manyvids.com/live/cam/abbymora", command[command.indexOf("--url") + 1])
-        assertEquals("/opt/ffmpeg", command[command.indexOf("--ffmpeg") + 1])
-        assertEquals("ultrafast", command[command.indexOf("--preset") + 1])
-        assertEquals("2500000", command[command.indexOf("--video-bitrate") + 1])
-        assertEquals("96000", command[command.indexOf("--audio-bitrate") + 1])
-        assertEquals("12s", command[command.indexOf("--start-timeout") + 1])
-        assertEquals("7s", command[command.indexOf("--idle-timeout") + 1])
-        assertFalse(command.any { it == "--out" })
+    fun `daemon client pulls TS over HTTP with bearer auth and deletes the session`() {
+        val payload = "TS-FROM-SHARED-DAEMON".encodeToByteArray()
+        val authHeader = AtomicReference<String?>()
+        val deletes = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/v1/stream") { exchange ->
+                authHeader.set(exchange.requestHeaders.getFirst("Authorization"))
+                assertTrue(exchange.requestURI.rawQuery.contains("abbymora"))
+                exchange.responseHeaders.add("Content-Type", "video/mp2t")
+                exchange.responseHeaders.add("X-ManyVids-Stream-Id", "session-1")
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.createContext("/v1/streams/session-1") { exchange ->
+                if (exchange.requestMethod == "DELETE") {
+                    deletes.incrementAndGet()
+                    exchange.sendResponseHeaders(200, -1)
+                } else {
+                    val body = """{"state":"ended","error":""}""".encodeToByteArray()
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.use { it.write(body) }
+                }
+                exchange.close()
+            }
+            server.start()
+            val config = ManyVidsConfig(
+                proxyBaseUrl = "http://127.0.0.1:${server.address.port}",
+                apiToken = "token-1"
+            )
+            val stream = HttpProxyManyVidsRtcStreamLauncher(config)
+                .launch(ManyVidsRoom("abbymora", "Abbymora", "ONLINE", "PUBLIC"))
+            assertContentEquals(payload, stream.input.readBytes())
+            assertNull(stream.endError())
+            stream.close()
+            assertEquals("Bearer token-1", authHeader.get())
+            assertEquals(1, deletes.get())
+        } finally {
+            server.stop(0)
+        }
     }
 
     private class FakeRtcStream(
         private val data: ByteArray,
-        private val exit: Int,
-        override val lastError: String? = null
+        private val endErrorMessage: String? = null
     ) : ManyVidsRtcStream {
         override val input: InputStream = ByteArrayInputStream(data)
         var closed = false
-        override fun exitValue(): Int = exit
+        override fun endError(): String? = endErrorMessage
         override fun close() { closed = true }
     }
 
     @Test
-    fun `rtc driver returns helper bytes and closes helper`() = runTest {
-        val stream = FakeRtcStream("abcdef".encodeToByteArray(), 0)
+    fun `rtc driver returns proxy bytes and closes the stream`() = runTest {
+        val stream = FakeRtcStream("abcdef".encodeToByteArray())
         val room = ManyVidsRoom("abbymora", "Abbymora", "ONLINE", "PUBLIC")
         val driver = ManyVidsRtcDriver(room, ManyVidsRtcStreamLauncher { stream }, Dispatchers.Unconfined, bufferSize = 4)
         val reader = driver.open()
@@ -327,14 +339,13 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `rtc driver surfaces nonzero helper exit as temporary failure`() = runTest {
-        val stream = FakeRtcStream("x".encodeToByteArray(), 7, "gateway discovery failed")
+    fun `rtc driver surfaces daemon stream error as temporary failure`() = runTest {
+        val stream = FakeRtcStream("x".encodeToByteArray(), "gateway discovery failed")
         val room = ManyVidsRoom("abbymora", "Abbymora", "ONLINE", "PUBLIC")
         val driver = ManyVidsRtcDriver(room, ManyVidsRtcStreamLauncher { stream }, Dispatchers.Unconfined, bufferSize = 4)
         val reader = driver.open()
         assertEquals("x", reader.read()?.decodeToString())
         val failure = assertFailsWith<DriverError.Temporary> { reader.read() }
-        assertTrue(failure.message!!.contains("exited 7"))
         assertTrue(failure.message!!.contains("gateway discovery failed"))
         reader.close()
         assertTrue(stream.closed)
@@ -346,7 +357,7 @@ class ManyVidsAdapterTest {
         val files = Channel<FileReady>(Channel.UNLIMITED)
         val exits = Channel<SessionExit>(Channel.UNLIMITED)
         val payload = "TS-ONE-CONTINUOUS-STREAM".encodeToByteArray()
-        val stream = FakeRtcStream(payload, 0)
+        val stream = FakeRtcStream(payload)
         val launcher = ManyVidsRtcStreamLauncher { stream }
         val adapter = adapter(config = ManyVidsConfig(cacheTtlMs = 0), launcher = launcher) { html(liveHtml()) }
         val runtime = RecorderRuntime(

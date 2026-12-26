@@ -1,0 +1,17 @@
+services:
+  manyvids-proxy:
+    build: .
+    image: xhrec-manyvids-proxy:local
+    restart: unless-stopped
+    environment:
+      MANYVIDS_PROXY_TOKEN: ${MANYVIDS_PROXY_TOKEN:?set MANYVIDS_PROXY_TOKEN}
+      MANYVIDS_PROXY_LISTEN: 0.0.0.0:8091
+    ports:
+      # XhRec in another container should instead join this service's Docker network
+      # and use http://manyvids-proxy:8091. This host binding is for local testing.
+      - "127.0.0.1:8091:8091"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

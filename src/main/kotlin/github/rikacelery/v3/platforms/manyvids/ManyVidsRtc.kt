@@ -11,28 +11,33 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.util.ArrayDeque
-import java.util.concurrent.TimeUnit
+import java.net.URI
+import java.net.URLEncoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = LoggerFactory.getLogger("github.rikacelery.v3.platforms.manyvids.ManyVidsRtc")
 
-/** A running Agora proxy process. Implementations own the process lifetime. */
+/** One active HTTP MPEG-TS pull from the separately deployed manyvids-proxy daemon. */
 interface ManyVidsRtcStream {
     val input: InputStream
 
-    /** Null while still running, or the process exit code after it exits. */
-    fun exitValue(): Int?
-
-    /** Closes the proxy's stdin and waits briefly for its graceful exit. */
+    /** Closes the HTTP body and asks the daemon to stop the corresponding session. */
     fun close()
 
-    /** Recent diagnostic tail. Must never contain tokens or signed URLs. */
-    val lastError: String? get() = null
+    /** Returns the daemon-side error after an unexpected EOF, if any. */
+    fun endError(): String? = null
 }
 
 fun interface ManyVidsRtcStreamLauncher {
@@ -40,146 +45,120 @@ fun interface ManyVidsRtcStreamLauncher {
 }
 
 /**
- * Launches the native Go proxy that uses Agora's official Server Gateway SDK and
- * outputs standard MPEG-TS (H.264/AAC) on stdout.
+ * XhRec's only coupling to the daemon: GET /v1/stream?url=... and consume the
+ * chunked MPEG-TS response body. The stream id header is used for status/DELETE.
  */
-class DefaultManyVidsRtcStreamLauncher(
+class HttpProxyManyVidsRtcStreamLauncher(
     private val config: ManyVidsConfig
 ) : ManyVidsRtcStreamLauncher {
+    private val baseUrl = config.proxyBaseUrl.trim().trimEnd('/')
+    private val client: HttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(config.connectTimeoutSeconds.toLong()))
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build()
+
     override fun launch(room: ManyVidsRoom): ManyVidsRtcStream {
-        val command = command(room)
-        logger.debug("Starting manyvids Agora proxy for {}", room.slug)
-        val builder = ProcessBuilder(command)
-        configureNativeLibraryPath(builder)
-        val process = builder.start()
-        return ProcessManyVidsRtcStream(process, room.slug)
+        val roomUrl = "https://www.manyvids.com/live/cam/${room.slug}"
+        val uri = URI.create("$baseUrl/v1/stream?url=${URLEncoder.encode(roomUrl, StandardCharsets.UTF_8)}")
+        val request = withAuth(
+            HttpRequest.newBuilder(uri)
+                .GET()
+                .timeout(Duration.ofSeconds(config.requestTimeoutSeconds.toLong()))
+                .header("Accept", "video/mp2t")
+        ).build()
+        logger.debug("Opening ManyVids proxy stream for {}", room.slug)
+        val response: HttpResponse<InputStream> = try {
+            client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("interrupted while opening ManyVids proxy stream", e)
+        } catch (e: IOException) {
+            throw IOException("cannot reach ManyVids proxy at $baseUrl: ${e.message}", e)
+        }
+        if (response.statusCode() != 200) {
+            val body = response.body().use { stream ->
+                runCatching { stream.readNBytes(4096).toString(StandardCharsets.UTF_8) }.getOrDefault("")
+            }
+            throw IOException("ManyVids proxy returned HTTP ${response.statusCode()}: ${body.take(600)}")
+        }
+        val sessionId = response.headers().firstValue("X-ManyVids-Stream-Id").orElse(null)
+        if (sessionId.isNullOrBlank()) {
+            response.body().close()
+            throw IOException("ManyVids proxy response missing X-ManyVids-Stream-Id")
+        }
+        return HttpProxyManyVidsRtcStream(
+            input = response.body(),
+            sessionId = sessionId,
+            statusUri = URI.create("$baseUrl/v1/streams/$sessionId"),
+            deleteUri = URI.create("$baseUrl/v1/streams/$sessionId"),
+            client = client,
+            token = config.apiToken
+        )
     }
 
-    internal fun command(room: ManyVidsRoom): List<String> = buildList {
-        add(config.proxyPath)
-        add("--url")
-        add("https://www.manyvids.com/live/cam/${room.slug}")
-        add("--stdout")
-        add("--stop-on-stdin-eof")
-        add("--ffmpeg")
-        add(config.ffmpegPath)
-        add("--preset")
-        add(config.preset)
-        add("--video-bitrate")
-        add(config.videoBitrate.toString())
-        add("--audio-bitrate")
-        add(config.audioBitrate.toString())
-        add("--start-timeout")
-        add("${config.startTimeoutSeconds}s")
-        add("--idle-timeout")
-        add("${config.idleTimeoutSeconds}s")
-        if (config.verboseProxy) add("--verbose")
-    }
-
-    private fun configureNativeLibraryPath(builder: ProcessBuilder) {
-        val proxyFile = File(config.proxyPath)
-        val parent = proxyFile.parentFile ?: return
-        val nativeDir = File(parent, "native")
-        if (!nativeDir.isDirectory) return
-        val osName = System.getProperty("os.name").lowercase()
-        val variable = when {
-            osName.contains("mac") -> "DYLD_LIBRARY_PATH"
-            osName.contains("win") -> "PATH"
-            else -> "LD_LIBRARY_PATH"
+    private fun withAuth(builder: HttpRequest.Builder): HttpRequest.Builder =
+        builder.apply {
+            config.apiToken?.takeIf(String::isNotBlank)?.let {
+                header("Authorization", "Bearer $it")
+            }
         }
-        val environment = builder.environment()
-        val previous = environment[variable]?.takeIf(String::isNotBlank)
-        environment[variable] = if (previous == null) {
-            nativeDir.absolutePath
-        } else {
-            nativeDir.absolutePath + File.pathSeparator + previous
-        }
-    }
 }
 
-private class ProcessManyVidsRtcStream(
-    private val process: Process,
-    slug: String
+private class HttpProxyManyVidsRtcStream(
+    override val input: InputStream,
+    val sessionId: String,
+    private val statusUri: URI,
+    private val deleteUri: URI,
+    private val client: HttpClient,
+    private val token: String?
 ) : ManyVidsRtcStream {
-    override val input: InputStream = process.inputStream
-    private val tailLock = Any()
-    private val tail = ArrayDeque<String>()
     private val closed = AtomicBoolean(false)
 
-    init {
-        Thread({
-            try {
-                process.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    lines.forEach { raw ->
-                        val line = raw.take(600)
-                        synchronized(tailLock) {
-                            if (tail.size >= 40) tail.removeFirst()
-                            tail.addLast(line)
-                        }
-                        logger.debug("manyvids-proxy[{}] {}", slug, line)
-                    }
-                }
-            } catch (e: IOException) {
-                logger.debug("manyvids-proxy[{}] stderr reader ended: {}", slug, e.javaClass.simpleName)
+    private fun builder(uri: URI): HttpRequest.Builder =
+        HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).apply {
+            token?.takeIf(String::isNotBlank)?.let { header("Authorization", "Bearer $it") }
+        }
+
+    override fun endError(): String? {
+        if (closed.get()) return null
+        return try {
+            val response = client.send(builder(statusUri).GET().build(), HttpResponse.BodyHandlers.ofString())
+            if (response.statusCode() != 200) return null
+            val json = Json.parseToJsonElement(response.body()).jsonObject
+            val state = json["state"]?.jsonPrimitive?.contentOrNull
+            if (state == "error") {
+                json["error"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank) ?: "daemon reported an unspecified error"
+            } else {
+                null
             }
-        }, "manyvids-proxy-stderr-$slug").apply {
-            isDaemon = true
-            start()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
         }
     }
-
-    override fun exitValue(): Int? = if (process.isAlive) null else process.exitValue()
-
-    override val lastError: String?
-        get() = synchronized(tailLock) { tail.joinToString(" | ").takeLast(1200) }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         try {
-            process.outputStream.close()
+            input.close()
         } catch (_: IOException) {
-            // Already closed.
+            // Closing the body already cancels the daemon's request context.
         }
-        // The framework stops reading at a cut boundary. Keep draining stdout so the
-        // proxy can flush its final MPEG-TS packets and stop ffmpeg instead of blocking
-        // on a full pipe or leaving an orphan child process behind.
-        val drainer = Thread({
-            val buffer = ByteArray(8 * 1024)
-            try {
-                process.inputStream.use { input ->
-                    while (input.read(buffer) >= 0) {
-                        // Bytes after the cut cannot join the closed writer file.
-                    }
-                }
-            } catch (_: IOException) {
-                // Process was terminated.
-            }
-        }, "manyvids-proxy-drain").apply {
-            isDaemon = true
-            start()
-        }
-        var interrupted = false
         try {
-            if (process.waitFor(5, TimeUnit.SECONDS)) return
-            process.destroy()
-            if (process.waitFor(2, TimeUnit.SECONDS)) return
-        } catch (_: InterruptedException) {
-            interrupted = true
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
-            try {
-                drainer.join(1000)
-            } catch (_: InterruptedException) {
-                interrupted = true
-            }
-            if (interrupted) Thread.currentThread().interrupt()
+            client.send(builder(deleteUri).DELETE().build(), HttpResponse.BodyHandlers.discarding())
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Exception) {
+            logger.debug("ManyVids proxy DELETE {} failed: {}", sessionId, e.javaClass.simpleName)
         }
     }
 }
 
 /**
- * Presents the proxy's MPEG-TS/H.264/AAC stdout as a continuous stream to the
- * framework. The writer stores those bytes as a raw archive; cuts are reconnect-only.
+ * Presents the HTTP MPEG-TS/H.264/AAC response body as a continuous stream.
+ * The writer stores those bytes as a raw archive; cuts are reconnect-only.
  */
 class ManyVidsRtcDriver(
     private val room: ManyVidsRoom,
@@ -190,7 +169,7 @@ class ManyVidsRtcDriver(
     init { require(bufferSize > 0) { "bufferSize must be positive" } }
 
     override suspend fun open(): StreamReader {
-        val stream = launcher.launch(room)
+        val stream = withContext(ioDispatcher) { launcher.launch(room) }
         return ManyVidsRtcReader(stream, ioDispatcher, bufferSize)
     }
 }
@@ -212,12 +191,12 @@ private class ManyVidsRtcReader(
                 throw e
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
-                throw DriverError.Temporary("manyvids rtc stream read failed: ${e.javaClass.simpleName}")
+                throw DriverError.Temporary("manyvids proxy HTTP stream read failed: ${e.message ?: e.javaClass.simpleName}")
             }
             if (count < 0) {
-                val exit = stream.exitValue()
-                if (exit != null && exit != 0) {
-                    throw DriverError.Temporary("manyvids Agora proxy exited $exit: ${stream.lastError.orEmpty()}")
+                val remoteError = stream.endError()
+                if (remoteError != null) {
+                    throw DriverError.Temporary("manyvids proxy stream ended with error: $remoteError")
                 }
                 return null
             }

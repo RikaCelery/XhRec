@@ -1,192 +1,212 @@
-# ManyVids Agora Proxy (Go + 官方 Server Gateway SDK)
+# ManyVids Agora Proxy Daemon
 
-这是一个独立的媒体代理：使用 **Agora 官方 Server Gateway Go SDK** 以访客身份加入
-ManyVids 的公开 Agora RTC 频道，把远端媒体转换成标准 **MPEG-TS（H.264 + AAC）**
-写到 stdout。XhRec 的 `ManyVidsAdapter` 只负责平台状态/访问策略和启动该代理，
-不需要浏览器、Node.js、Java 运行时或 Agora JS SDK。
+这是一个独立部署的常驻 Go 服务：进程内初始化一次 Agora 官方 **Server Gateway Go SDK**，
+按 XhRec 的 HTTP 请求建立房间会话，把公开 ManyVids 直播转成标准 **MPEG-TS
+（H.264 + AAC）**，通过 HTTP chunked 响应交给 XhRec。
 
-## 数据路径
+**它不随 XhRec 打包，也不由 XhRec 启动。** XhRec 只持有 daemon 的 base URL 和可选
+Bearer token；代理二进制、Agora native SDK、ffmpeg、编码参数和监听端口都属于 daemon
+自己的容器。
+
+## 架构
 
 ```text
-ManyVids guest HTML (channelId, rtc token, uid)
-        │
-        ▼
-tools/manyvids-proxy（Go 静态调用官方 Server Gateway SDK）
-        ├─ Agora Go SDK：加入频道、自动订阅、网关选择/重连/ICE 由官方处理
-        ├─ OnEncodedVideoFrame：收到 VP8 access unit（不解码）
-        ├─ OnPlaybackAudioFrameBeforeMixing：48 kHz / mono / s16le PCM
-        ├─ IVF pipe（90 kHz 到达时间戳）┐
-        ├─ PCM s16le pipe              ├─► ffmpeg：libx264 + AAC → MPEG-TS
-        └──────────────────────────────┘              │
-                                                       ▼
-                                           stdout（仅二进制 TS）
-                                                       │
-XhRec ManyVidsRtcDriver : ContinuousDriver ◄──────────┘
-        └─ WriterComponent 原样写入 .ts（RAW_ARCHIVE）
+XhRec（独立进程/容器）
+   │  GET http://manyvids-proxy:8091/v1/stream?url=<room>
+   │  Authorization: Bearer <token>
+   ▼
+manyvids-proxy daemon（另一个容器）
+   ├─ AgoraServerGateway：整个 daemon 只 Initialize 一次
+   ├─ 每个活跃 HTTP 拉流：
+   │    ├─ ManyVids guest HTML → channelId / rtc token / uid
+   │    ├─ 独立 RtcConnection（官方 SDK 负责接入点/重连/ICE）
+   │    ├─ OnEncodedVideoFrame（VP8）→ IVF pipe（90 kHz 时间戳）
+   │    ├─ PCM s16le 48 kHz mono → PCM pipe
+   │    └─ 独立 ffmpeg：libx264 + AAC → MPEG-TS
+   └─ chunked video/mp2t 响应（带 X-ManyVids-Stream-Id）
+   │
+   ▼
+XhRec ManyVidsRtcDriver : ContinuousDriver
+   └─ WriterComponent 原样写入 .ts（RAW_ARCHIVE）
 ```
 
-关键点：
+关键行为：
 
-- 官方 Go SDK 负责 Agora 的接入点选择、网络重连、ICE、DTLS/SRTP 与订阅；
-  我们不再自己实现 Agora 网关协议。
-- 视频直接使用 SDK 回调里的 encoded VP8，不先解码再编码；因为标准 MPEG-TS
-  需要 H.264，代理只做一次 VP8→H.264 转码。
-- 当前 Go SDK 2.2.8 没有暴露“接收 encoded audio”回调，因此音频以 PCM 取出并由
-  ffmpeg 编码成 AAC。输出是通用播放器/ffprobe 可直接识别的 MPEG-TS。
-- **没有 Chrome、MediaRecorder、Node.js、Java 或 Agora Web SDK。**
+- daemon 可以长期后台运行；HTTP 请求到达才为该次录制开一个房间会话。
+- 一个 GET 对应一个会话和一个消费者；客户端断开后，daemon 取消该房间的 Agora
+  连接、结束 ffmpeg、释放会话资源。`DELETE /v1/streams/{id}` 也可显式停止。
+- 多个不同房间可在同一 daemon 中并发，每个房间仍有自己的 `RtcConnection` 和一个
+  ffmpeg 子进程；共享的是 daemon 进程、Agora SDK 初始化、HTTP 端口和监控入口。
+- 视频使用 SDK 的 encoded VP8 回调；标准 MPEG-TS 需要 H.264，因此每个活跃会话
+  做一次 VP8→H.264 转码和 PCM→AAC 编码。
+- 不再有本地 `ProcessBuilder`、stdin EOF 停进程或随 XhRec 的代理二进制路径配置。
 
-## 依赖与构建
+## HTTP API
 
-构建要求：
+除 `/healthz` 外，设置 `MANYVIDS_PROXY_TOKEN`/`--api-token` 后，`/v1/*` 都要求：
 
-- Go ≥ 1.21（本机实测 Go 1.27.5）
-- Git、make、C 编译器（Go SDK 使用 cgo）
-- `ffmpeg` 带 `libx264` 和 `aac` 编码器（本机 ffmpeg 9.0.2 已验证）
-- 网络能访问 GitHub 与 Agora SDK 下载地址
+```http
+Authorization: Bearer <token>
+```
 
-运行平台：
+### 拉流
 
-- 生产目标：Linux x86_64（Agora 官方 Server Gateway 支持 Ubuntu 18.04+；需 glibc，
-  标准 Alpine `musl` 运行时不能直接加载；请使用 Debian/Ubuntu 基础镜像或独立容器）
-- 本机开发：macOS（Agora Go SDK 提供 `agora_sdk_mac`，已验证 macOS arm64）
-- 官方文档写明 Go SDK 需要 Go 1.21+、约 2 GB RAM；底层 native 库由官方分发
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  --get --data-urlencode "url=https://www.manyvids.com/live/cam/<handle>" \
+  http://manyvids-proxy:8091/v1/stream -o recording.ts
+```
 
-构建（自动拉取 Agora Go Server SDK `release/2.2.8` 及当前平台 native 库）：
+- `url` 可为 ManyVids handle 或完整 `/live/cam/<handle>` URL。
+- 成功返回 `200 OK`、`Content-Type: video/mp2t`、`Transfer-Encoding: chunked`，
+  响应头 `X-ManyVids-Stream-Id: <id>`。
+- 房间不可用/页面无 guest meeting 信息返回 `502` JSON error。
+- 该 GET 是长连接；关闭响应体/断开 TCP 就会停止对应 daemon 会话。
+- 客户端要开启流式读取，不要用会等待响应结束的普通 HTTP 缓存调用。
+
+### 管理接口
+
+```bash
+# 所有近期会话（含 ended/error 诊断和统计）
+curl -s -H "Authorization: Bearer $TOKEN" http://manyvids-proxy:8091/v1/streams
+
+# 单个会话状态：state=starting|streaming|ended|error
+curl -s -H "Authorization: Bearer $TOKEN" http://manyvids-proxy:8091/v1/streams/<id>
+
+# 显式停止会话（取消 Agora + ffmpeg）
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" http://manyvids-proxy:8091/v1/streams/<id>
+
+# 健康检查（无需 token）
+curl -s http://manyvids-proxy:8091/healthz
+```
+
+`GET /v1/streams/{id}` 返回 `state`、`error`、`handle`、`video_frames`、`key_frames`、
+`audio_chunks`、`video_bytes`、`audio_bytes` 和时间戳。结束的会话保留约 1 小时，
+供错误诊断与状态查询。
+
+## 本机 macOS 运行（开发验证）
+
+要求：Go ≥ 1.21、Git/make/C 编译器、ffmpeg（含 libx264/AAC）、当前平台 Agora
+native SDK。当前 Mac 已实测：Go 1.27.5、ffmpeg 9.0.2、macOS arm64。
 
 ```bash
 cd <repo>
 tools/manyvids-proxy/build.sh
-```
 
-脚本会：
-
-1. 将官方 SDK 克隆到 `$HOME/.cache/xhrec/Agora-Golang-Server-SDK`（可用
-   `AGORA_GO_SERVER_SDK_DIR` 覆盖）。
-2. 在 SDK 内运行 `make deps`。
-3. 生成临时 `go.work` 并以当前平台编译本目录，产物为
-   `tools/manyvids-proxy/bin/manyvids-proxy`（已 `.gitignore`，不提交二进制）。
-4. 将当前平台 native 库复制到 `tools/manyvids-proxy/bin/native/`。Kotlin 启动器会
-   自动给子进程设置 `DYLD_LIBRARY_PATH`（macOS）或 `LD_LIBRARY_PATH`（Linux），
-   无需污染系统环境。
-
-### 手动运行代理
-
-```bash
-cd <repo>
+export MANYVIDS_PROXY_TOKEN=change-me
 DYLD_LIBRARY_PATH="$PWD/tools/manyvids-proxy/bin/native" \
-  tools/manyvids-proxy/bin/manyvids-proxy \
-  --url https://www.manyvids.com/live/cam/<handle> \
-  --stdout --duration 10s --verbose > recording.ts
+  tools/manyvids-proxy/bin/manyvids-proxy --listen 127.0.0.1:8091
 ```
 
-Linux 将 `DYLD_LIBRARY_PATH` 换成 `LD_LIBRARY_PATH`。不传 `--duration` 时持续录制，
-直到 Ctrl-C/SIGTERM；`--stop-on-stdin-eof` 可在父进程关闭 stdin 时优雅收尾
-（Kotlin ProcessBuilder 会传）。
+`build.sh` 会：
 
-主要参数：
+1. 把 Agora Go Server SDK `release/2.2.8` 下载到
+   `$HOME/.cache/xhrec/Agora-Golang-Server-SDK`（可用 `AGORA_GO_SERVER_SDK_DIR` 覆盖）。
+2. 在 SDK 内运行 `make deps`。
+3. 编译 Go 源码到 `tools/manyvids-proxy/bin/manyvids-proxy`。
+4. 复制当前平台 native 库到 `tools/manyvids-proxy/bin/native/`。
+
+这些产物都在 `.gitignore`，不会提交，也不属于 XhRec 运行包。Linux 用
+`LD_LIBRARY_PATH=.../bin/native` 即可；daemon 的 `--ffmpeg` 可指定 ffmpeg 路径。
+
+daemon 参数：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--url` | 必填 | ManyVids handle 或完整公开房间 URL |
-| `--stdout` | 必填 | 只写二进制 MPEG-TS 到 stdout；日志全部到 stderr |
-| `--duration` | 0 | Go duration，如 `10s`；0 表示持续 |
-| `--start-timeout` | 45s | 等待加入频道并收到首个 VP8 关键帧 |
-| `--idle-timeout` | 30s | 超过该时间没有视频帧则退出（0 关闭） |
+| `--listen` | `0.0.0.0:8091` | HTTP 监听地址（Docker 内暴露 8091） |
+| `--api-token` | 空 | `/v1/*` 的 Bearer token；生产必须设置。也读 `MANYVIDS_PROXY_TOKEN` |
 | `--ffmpeg` | `FFMPEG_PATH`/`ffmpeg` | ffmpeg 可执行文件 |
-| `--preset` | `veryfast` | libx264 preset；CPU 紧张可换 `ultrafast` |
-| `--video-bitrate` | 4000000 | H.264 输出码率（bps） |
-| `--audio-bitrate` | 128000 | AAC 输出码率（bps） |
-| `--stop-on-stdin-eof` | false | stdin 关闭时优雅停止 |
-| `--verbose` | false | 在 stderr 输出 Agora 连接事件与选择到的发布者 |
+| `--preset` | `veryfast` | libx264 preset，如 `ultrafast` |
+| `--video-bitrate` | 4000000 | H.264 输出码率 bps |
+| `--audio-bitrate` | 128000 | AAC 输出码率 bps |
+| `--start-timeout` | 45s | 连接并等待首个视频关键帧 |
+| `--idle-timeout` | 30s | 无视频帧多久后结束会话；0 关闭 |
+| `--verbose` | false | 输出每会话 Agora 事件到容器日志 |
 
-检查产物：
+## 独立 Docker 容器
+
+`tools/manyvids-proxy/` 下有自己的 `Dockerfile`、`.dockerignore` 和 `docker-compose.yml`。
+没有修改 XhRec 自身的 Dockerfile/镜像，也没有把代理复制进 XhRec 镜像。
 
 ```bash
-ffprobe -v error -show_entries format=format_name,duration \
-  -show_entries stream=codec_name,codec_type,width,height,avg_frame_rate,sample_rate,channels \
-  -of json recording.ts
-ffmpeg -v error -i recording.ts -f null -
+export MANYVIDS_PROXY_TOKEN='choose-a-long-random-token'
+docker compose -f tools/manyvids-proxy/docker-compose.yml up -d --build
+
+curl -s http://127.0.0.1:8091/healthz
 ```
 
-预期：`mpegts`、H.264（30 fps 输出）、AAC 48 kHz mono；完整解码 stderr 为空。
+Docker 构建使用两阶段：
 
-## Kotlin 适配器接入
+- 构建阶段：`golang:1.23-bookworm`，调用同一个 `build.sh` 下载官方 SDK/native 库并编译。
+- 运行阶段：`debian:bookworm-slim`（glibc，不能换成 Alpine/musl），安装 ffmpeg、
+  ca-certificates、tini、curl；复制二进制和 native 库；以 uid 65534 运行。
 
-源码在 `src/main/kotlin/github/rikacelery/v3/platforms/manyvids/`：
+**XhRec 是独立容器时**，不要用 compose 示例里的 `127.0.0.1:8091` 主机绑定，而是让
+XhRec 与代理加入同一 Docker network，在 XhRec 配置里使用
+`http://manyvids-proxy:8091`。不要把带 `/v1/stream` 的端口直接暴露到公网；至少设置
+长随机 Bearer token，最好只在私有网络内可达。
 
-| 文件 | 改动后的职责 |
-|---|---|
-| `ManyVidsConfig.kt` | `proxyPath`、`ffmpegPath`、x264 preset/码率/超时等配置 |
-| `ManyVidsApiClient.kt` | 沿用浏览器指纹 Ktor 客户端解析公开房间状态 |
-| `ManyVidsStatus.kt` | 直播状态、episode 边界、标题解析 |
-| `ManyVidsAdapter.kt` | `PlatformAdapter`，`media.resolve` 返回 `extension="ts"` 的连续源 |
-| `ManyVidsRtc.kt` | `ManyVidsRtcDriver : ContinuousDriver`，启动 Go 代理、读取 TS stdout、设置 native library 路径、取消/退出清理 |
+注意：Dockerfile 书写基于本机 Go 原生构建和独立 Linux 实播验证，但本机未安装
+Docker，**本容器镜像本身尚未在本机 build/run 验证**；首次部署时请在 Docker 主机
+确认 `docker compose ... up --build` 和 `/healthz`。
 
-默认配置：
+## XhRec 侧配置
+
+XhRec 的配置只包含 daemon 地址和 HTTP 参数，不再有 `proxyPath`、`ffmpegPath`、
+`preset`、码率或超时（这些属于 daemon 容器）。
 
 ```json
 {
   "platformHosts": ["www.manyvids.com"],
-  "proxyPath": "tools/manyvids-proxy/bin/manyvids-proxy",
-  "ffmpegPath": "ffmpeg",
-  "preset": "veryfast",
-  "videoBitrate": 4000000,
-  "audioBitrate": 128000,
-  "startTimeoutSeconds": 45,
-  "idleTimeoutSeconds": 30,
+  "proxyBaseUrl": "http://manyvids-proxy:8091",
+  "apiToken": "same-token-as-daemon",
+  "connectTimeoutSeconds": 5,
+  "requestTimeoutSeconds": 30,
   "cacheTtlMs": 10000,
-  "streamBufferBytes": 65536,
-  "verboseProxy": false
+  "streamBufferBytes": 65536
 }
 ```
 
-`proxyPath` 可用 `XHREC_MANYVIDS_PROXY` 覆盖；`ffmpegPath` 可用 `FFMPEG_PATH`。
-`proxyPath` 若位于 `tools/.../bin/manyvids-proxy`，启动器会自动寻找同级 `native/`。
+- 配置文件仍为 `manyvids.json` 或 `XHREC_MANYVIDS_CONFIG`。
+- `proxyBaseUrl` 可用 `XHREC_MANYVIDS_PROXY_URL` 覆盖，本机默认
+  `http://127.0.0.1:8091`。
+- token 可用 `XHREC_MANYVIDS_PROXY_TOKEN`，须与 daemon 的 `MANYVIDS_PROXY_TOKEN`
+  一致；生产不要留空。
+- `ManyVidsRtcDriver` 的 `open()` 发一个 `GET /v1/stream?...`，只拿响应体
+  `InputStream`；`read()` 直接转交 MPEG-TS 字节；`close()` 先关闭 HTTP 响应体，
+  再 `DELETE /v1/streams/{id}`。流异常结束时查询状态接口的 `error` 并作为
+  `DriverError.Temporary` 抛给 Scheduler。
 
-**房间能力要求未变**：连续源仍需通过 `POST /settings?id=<roomId>` 允许
-`CutPrecision.RECONNECT` 与 `OutputMode.RAW_ARCHIVE`，否则 `CapabilityNegotiator`
-会以默认 HLS requirements 拒绝它。示例：
+连续源仍需要房间通过 `POST /settings?id=<id>` 允许
+`allowedCuts=["RECONNECT"]` 和 `allowedOutputs=["RAW_ARCHIVE"]`；默认 HLS 要求不会
+接受它。仅支持公开访客房间，私有/付费房不会进入代理。
 
-```bash
-curl -X POST 'http://localhost:8090/settings?id=1' \
-  -H 'Content-Type: application/json' \
-  -d '{"requirements":{"allowedCuts":["RECONNECT"],"allowedOutputs":["RAW_ARCHIVE"]}}'
-```
+## 验证记录
 
-只支持公开访客房间；私有/付费房不会进入代理，也不保存或复用主播令牌。公开访问策略
-默认 `recordPublic=true`，可在 accessPolicy 中关掉。
+- 官方 Agora Go SDK 2.2.8 + Go 1.27.5、macOS arm64 正常初始化；daemon 全局只
+  Initialize 一次。
+- 实测一个 daemon 同时拉 `allisonstar` 和 `ambermooon` 两个真实直播会话：两条
+  HTTP 流约 6 秒分别收到约 1.7 MB / 1.6 MB MPEG-TS，均识别为 H.264 1280×720 +
+  AAC；最终会话全部自动结束，无残留 ffmpeg 子进程。
+- 单流 curl 6 秒实测约 3.1 MB，ffprobe 识别 MPEG-TS、H.264 30fps、AAC 48 kHz mono，
+  `ffmpeg -v error -f null -` 退出 0、stderr 0 字节。
+- 完整 XhRec 链路（Kotlin adapter → HTTP daemon → 官方 SDK → ffmpeg → HTTP →
+  ContinuousDriver/Writer）实播约 3.6 MB / 7.05 秒，close 约 31 ms，之后无残留
+  ffmpeg 进程；daemon 状态接口显示会话 ended。
+- Go 单测 8 项通过：覆盖房间解析、IVF mux、HTTP API 的 Bearer 认证/健康/会话状态/
+  DELETE 取消。Kotlin 覆盖 daemon 配置、HTTP 拉流 + Authorization + DELETE、
+  错误传播和 RAW_ARCHIVE `.ts` 写入；全量 Gradle 根项目 216 项（5 项既有跳过）和
+  cutter 105 项均通过，0 失败。
 
-## 验证记录（2026-12-26）
+## 限制与后续
 
-- 官方 Server Gateway Go SDK 2.2.8 + Go 1.27.5 在本机 macOS arm64 编译成功。
-- 直接用官方 SDK 加入 ManyVids 当前公开房间 `_cat_18`（ManyVids App ID 与访客 token）：
-  15 秒收到 418 个 encoded VP8 帧（1 个 keyframe）与约 14.5 秒 48 kHz mono PCM。
-- Go 代理实际输出（`--duration 6s`）：ffprobe 识别 MPEG-TS + H.264 30 fps + AAC
-  48 kHz mono，duration≈6.10s；`ffmpeg -f null -` 退出 0、stderr 0 字节。
-- Kotlin `ManyVidsAdapter → ManyVidsRtcDriver → Go proxy` 实播联调：输出 1280×720
-  H.264 30fps + AAC 48k mono，约 3.4 MiB，解码成功；`reader.close()` 约 41 ms，
-  之后无残留 `manyvids-proxy` / `ffmpeg` 进程。
-- 另有一次同一房间输出 960×540，说明发布端会动态改变发送分辨率；代理按 SDK 回调
-  实际尺寸出流。
-- Go 单测 5 项通过；Kotlin ManyVids 适配器 12 项通过；完整 Gradle 套件
-  （根项目 216 项、5 项既有跳过、0 失败；cutter 105 项、0 失败）全部通过。
-
-## 限制与后续方向
-
-- 这是**代理/转码**，不是零拷贝录制：MPEG-TS 需要 H.264/AAC，因此 ffmpeg 会把
-  VP8 转 H.264、PCM 转 AAC。可在 `preset`/码率/硬件编码器上优化 CPU，但换来的是
-  标准播放器兼容和稳健的连续 TS。
-- 当前依赖 Agora 官方闭源 native 库（Server Gateway SDK），必须遵守 Agora 的
-  SDK 许可、计费与授权要求；ManyVids 的 App ID 和访客 token 用于公开访客接入的
-  场景需要你自行确认合规。代理本身不创建或伪造 Agora 凭据。
-- SDK 自动处理网络重连/网关回退；但 token 到期（约 24h）时代理会结束当前进程，由
-  Scheduler 新开 session 获取新访客 token。未实现同一连接内 `RenewToken`。
-- 仅转发第一个视频发布者与第一个音频发布者的媒体，适用于 ManyVids 公开单人直播。
-- 仅支持 VP8 远端编码（ManyVids Web 发布端实际使用 VP8）。若出现 H.264/AV1/HEVC，
-  代理会报 unsupported codec 并退出。
-- 输出是实时 MPEG-TS，不写 moov/duration 头；ffprobe/播放器可正常扫描时长。框架
-  在录制上限处直接停止 reader 时，最后不足一个 TS 包的尾部可能被丢弃；MPEG-TS
-  可在任意 TS 边界继续解码，日志/产物仍可用。
-- 当前 Docker 运行镜像是 Alpine，需改为 glibc Linux 或单独运行代理容器；并将
-  `bin/manyvids-proxy` + `bin/native` 及 ffmpeg 打包到运行环境。源码、构建脚本和
-  本地验证已完成，容器镜像打包未在本机（无 Docker）验证。
+- 每个并发 HTTP 拉流仍对应独立 Agora RtcConnection 与 ffmpeg 编码，这是媒体处理
+  成本；共享 daemon 省去重复初始化/进程管理，但不会把多房间视频编码变成一份。
+- 只支持一个消费者 per session；XhRec 断开即结束该会话，不把上游流长期缓存给多个
+  订阅者。需要多订阅者或独立持续录制，需要另加会话生命周期/广播层。
+- 当前 SDK Go 包装没有接收 encoded audio 的回调，音频是 PCM→AAC；标准 MPEG-TS
+  需要 H.264，因此是转码而非零拷贝。
+- token 到期约 24h 后会话结束，XhRec Scheduler 下一轮重新 GET 获取新访客 token；
+  未实现同一连接内 `RenewToken`。
+- 只转发第一个视频/音频发布者；仅 VP8，其他编码会让会话报错结束。
+- daemon 不持久化媒体；录制文件由 XhRec Writer 写入。HTTP 响应关闭即停止上游。

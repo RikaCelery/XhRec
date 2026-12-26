@@ -153,18 +153,19 @@ All domains can also be managed at runtime from the WebUI (network icon in the t
 
 ### ManyVids RTC adapter
 
-The `platform-framework` registry includes the `manyvids` platform. Its adapter starts the
-standalone Go proxy under [`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md), which uses
-the official **Agora Server Gateway Go SDK** to join a public channel and receive media. The proxy
-uses ffmpeg to expose standard MPEG-TS (H.264/AAC) to the framework's `ContinuousDriver`, which
-archives the raw `.ts` file. No browser, MediaRecorder, Node.js or Java runtime is involved.
-Building the proxy requires Go ≥ 1.21 and Agora's native SDK. Configuration lives in
-`manyvids.json` or `XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require the room to allow
+The `platform-framework` registry includes the `manyvids` platform. Its proxy is a
+**separately deployed, long-running Go HTTP daemon container** under
+[`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md); it is not embedded in or started by
+XhRec. The daemon uses the official **Agora Server Gateway Go SDK** to receive a public channel
+and ffmpeg to expose standard MPEG-TS (H.264/AAC). XhRec's `ManyVidsRtcDriver` pulls that HTTP
+stream and the framework's `ContinuousDriver` archives it as raw `.ts`. XhRec only configures
+`proxyBaseUrl`, optional `apiToken` and HTTP settings via `manyvids.json` or
+`XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require the room to allow
 `allowedCuts=["RECONNECT"]` and `allowedOutputs=["RAW_ARCHIVE"]` via `POST /settings?id=<id>`;
 the default HLS-oriented requirements reject continuous sources. Only public guest rooms are
 supported (no private/paid access). See
-[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md) for architecture, build,
-configuration and runtime limitations.
+[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md) for the HTTP API, standalone
+Docker build, configuration and limitations.
 
 ### users.txt
 
