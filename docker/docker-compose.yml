@@ -14,25 +14,32 @@ services:
       - 8090:8090
     environment:
       TZ: "America/Chicago"  # Update to your local time zone
-      # --- Required: point the app at the mounted volumes below. The
-      # app's own built-in defaults are relative paths under /app and
-      # do NOT know about these mounts, so these three must be set. ---
+      # --- Paths to the mounted /app/config and /app/recordings volumes. ---
       XHREC_OUTPUT: /app/recordings
-      XHREC_FILE: /app/config/list.conf
-      XHREC_USERS: /app/config/users.txt
+      XHREC_TMP: /app/tmp
+      # XhRec 2 room catalog (RoomCatalog v2 JSON; list.conf/users.txt are no longer read).
+      XHREC_FILE: /app/config/rooms.json
       XHREC_POST: /app/config/postprocessor.json
+      # Optional per-platform JSON config files. Each adapter also has defaults,
+      # so a missing file is allowed.
+      XHREC_CB_CONFIG: /app/config/chaturbate.json
+      XHREC_XHLIVE_CONFIG: /app/config/xhamsterlive.json
+      XHREC_MANYVIDS_CONFIG: /app/config/manyvids.json
       # --- Optional: uncomment to override the app's own defaults. ---
       # XHREC_TLS: true          # Enable/disable HTTPS with a self-signed cert (default: true)
       # XHREC_PORT: 8090         # Must match the ports mapping and Dockerfile EXPOSE above if changed
-      # XHREC_TMP: tmp           # Scratch space for in-progress downloads; relative to /app (ephemeral) by default
+      # XHREC_API_TOKEN: change-me  # Protect HTTP API and WebUI; prefer a Docker secret/managed env value.
+      # ManyVids uses the separately deployed multi-platform HTTP daemon, not a sidecar in this container.
+      # XHREC_MANYVIDS_PROXY_URL: http://manyvids-proxy:8091
+      # XHREC_MANYVIDS_PROXY_TOKEN: same-token-as-daemon
 
     volumes:
-      # Mount configuration files/templates directory
+      # Mount rooms.json, postprocessor.json and optional per-platform JSON files here.
       - ./config:/app/config
       # Mount directory where recorded video streams are saved
       - ./recordings:/app/recordings
-      # Optional tmp dir for in-progress downloads
-      # ./tmp/:/app/tmp
+      # In-progress downloads (retained until Writer finalizes them).
+      - ./tmp:/app/tmp
     logging:
       driver: "json-file"
       options:

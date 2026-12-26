@@ -16,6 +16,8 @@ import kotlinx.serialization.json.longOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+private val xHamsterHostsJson = Json { encodeDefaults = true }
+
 class XHamsterLiveAdapter(
     private val config: XHamsterLiveConfig,
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
@@ -172,10 +174,10 @@ class XHamsterLiveAdapter(
         ioDispatcher = ioDispatcher
     )
 
-    override fun hosts() = Json { encodeDefaults = true }.encodeToJsonElement(config.hosts).jsonObject
+    override fun hosts() = xHamsterHostsJson.encodeToJsonElement(config.hosts).jsonObject
 
     override fun validateHosts(value: JsonObject) {
-        val next = Json.decodeFromJsonElement<XHamsterLiveHosts>(value)
+        val next = xHamsterHostsJson.decodeFromJsonElement<XHamsterLiveHosts>(value)
         val hosts = next.platformHosts + next.webSocketHosts + next.hlsHosts +
             listOf(next.webHost, next.previewHost, next.thumbHost, next.hlsMasterHost)
         require(hosts.all { it.matches(Regex("[a-zA-Z0-9.-]+(:[0-9]{1,5})?")) })
@@ -183,7 +185,7 @@ class XHamsterLiveAdapter(
 
     override fun updateHosts(value: JsonObject) {
         validateHosts(value)
-        val next = Json.decodeFromJsonElement<XHamsterLiveHosts>(value)
+        val next = xHamsterHostsJson.decodeFromJsonElement<XHamsterLiveHosts>(value)
         config.hosts = next
         apiClient.updateHosts(next)
         events.updateHosts(next)
