@@ -14,6 +14,24 @@ import java.util.concurrent.atomic.AtomicReference
 
 private const val INITIALIZATION_CACHE_CAPACITY = 16
 
+/**
+ * Identity of an fMP4 initialization segment, independent of which CDN mirror or signed query
+ * delivered it. XHamsterLive rotates the `#EXT-X-MAP` host between its .org/.net mirrors while
+ * serving the same init file; comparing the full ResourceRef rotated the recording every poll.
+ */
+private fun initializationIdentity(ref: ResourceRef): String {
+    val raw = ref.value
+    return runCatching {
+        val uri = java.net.URI(raw)
+        if (uri.isAbsolute && !uri.rawPath.isNullOrEmpty()) uri.rawPath
+        else raw.substringBefore('?').substringBefore('#')
+    }.getOrElse { raw.substringBefore('?').substringBefore('#') }
+}
+
+private fun sameInitialization(left: ResourceRef?, right: ResourceRef?): Boolean =
+    if (left == null || right == null) left == right
+    else initializationIdentity(left) == initializationIdentity(right)
+
 data class SessionResult(val reason: EndReason, val checkpoint: WriteCheckpoint?, val failure: String? = null,
     val retryable: Boolean = false, val refreshSource: Boolean = false, val madeProgress: Boolean = false
 )
@@ -363,7 +381,7 @@ class SessionComponent(
         }
 
         suspend fun prepareUnit(init: ResourceRef?) {
-            val changed = index > 0 && init != initialization
+            val changed = index > 0 && !sameInitialization(init, initialization)
             if (sizeReached || (timeBoundary && index > 0) || changed) {
                 val reason = when {
                     changed -> EndReason.NewInit

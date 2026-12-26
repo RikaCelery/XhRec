@@ -507,6 +507,24 @@ class HlsInitValidationTest {
     }
 
     @Test
+    fun `CDN mirror and signed-query changes for the same init path do not rotate files`() = runTest {
+        val first = "https://media-hls.doppiocdn.org/b-hls/room/init_abc.mp4?token=old"
+        val second = "https://media-hls.doppiocdn.net/b-hls/room/init_abc.mp4?token=new"
+        val driver = object : Driver() {
+            override suspend fun readWindow(after: MediaPosition?) =
+                MediaWindow(listOf(unit(1, first), unit(2, second)), ended = true)
+        }
+        val result = record(driver, drmValidator)
+        assertNull(result.failure)
+        assertEquals(listOf(first + "m1m2"), contents())
+        assertEquals(listOf(EndReason.StreamEnd), events.filterIsInstance<FileReady>().map { it.reason })
+        val data = messages.filterIsInstance<StreamData>()
+        assertEquals(listOf(true, false, false), data.map { it.initialization })
+        assertEquals(1, messages.count { it is StreamStart })
+        assertEquals(1, messages.count { it is StreamEnd })
+    }
+
+    @Test
     fun `permanent playlist failure after a plaintext window keeps the earlier sealed file`() = runTest {
         var reads = 0
         val driver = object : Driver() {
