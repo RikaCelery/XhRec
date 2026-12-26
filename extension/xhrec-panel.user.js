@@ -1,13 +1,19 @@
 // ==UserScript==
 // @name         XhRec Control Panel
 // @namespace    https://github.com/RikaCelery/XhRec
-// @version      2.0.0
-// @description  XhRec 2.x recording control panel for XHamsterLive
+// @version      2.1.0
+// @description  XhRec 2.x recording control panel for XHamsterLive, Chaturbate and ManyVids
 // @author       RikaCelery
 // @match        https://xhamsterlive.com/*
 // @match        https://*.xhamsterlive.com/*
 // @match        https://xham.live/*
 // @match        https://*.xham.live/*
+// @match        https://stripchat.com/*
+// @match        https://*.stripchat.com/*
+// @match        https://chaturbate.com/*
+// @match        https://*.chaturbate.com/*
+// @match        https://manyvids.com/*
+// @match        https://*.manyvids.com/*
 // @license      MIT
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -43,8 +49,26 @@
 
   let SERVER = normalizeServer(rawHost) || "https://localhost:8090";
 
-  // Paths that look like a single model slug but are site pages, not users.
-  const RESERVED = new Set([
+  const PLATFORM_LABELS = {
+    xhamsterlive: "XHamsterLive",
+    chaturbate: "Chaturbate",
+    manyvids: "ManyVids"
+  };
+
+  function platformForHostname(hostname) {
+    const host = String(hostname || "").toLowerCase();
+    const on = suffix => host === suffix || host.endsWith("." + suffix);
+    // XHamsterLive and StripChat share the same 2.x adapter and API platform id.
+    if (on("xhamsterlive.com") || on("xham.live") || on("stripchat.com")) return "xhamsterlive";
+    if (on("chaturbate.com")) return "chaturbate";
+    if (on("manyvids.com")) return "manyvids";
+    return null;
+  }
+
+  const HANDLE_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+
+  // Paths that look like a single model slug on XHamsterLive/StripChat but are site pages.
+  const XHLIVE_RESERVED = new Set([
     "about", "api", "blog", "categories", "chat", "cookies-policy", "couples",
     "discover", "dmca", "favorites", "girls", "help", "login", "manifest.json",
     "men", "model", "models", "parental-control", "privacy", "register", "report",
@@ -52,7 +76,18 @@
     "terms", "trans", "watch-history"
   ]);
 
-  function slugFromLocation() {
+  // Top-level Chaturbate pages are not model rooms.
+  const CHATURBATE_RESERVED = new Set([
+    "about", "accounts", "affiliates", "api", "apps", "auth", "billing", "blog",
+    "broadcast", "cam-models", "categories", "chat", "contest", "contact", "couples",
+    "couples-cams", "dmca", "faq", "featured", "female", "female-cams", "girls",
+    "help", "home", "login", "logout", "male-cams", "mobile", "new", "payments",
+    "photos", "privacy", "register", "search", "signup", "support", "tags", "terms",
+    "trans", "trans-cams", "videos", "voucher", "winners"
+  ]);
+  const CHATURBATE_ROOM_TABS = new Set(["about", "photos", "videos"]);
+
+  function routeFromLocation() {
     let parts;
     try {
       parts = window.location.pathname.split("/").filter(Boolean)
@@ -60,13 +95,34 @@
     } catch (_) {
       return null;
     }
-    // Current room URL: /<username>. Profile page URL: /model/<username>.
+    const platform = platformForHostname(window.location.hostname);
+    if (!platform) return null;
+
+    if (platform === "manyvids") {
+      // XhRec's ManyVids adapter room URL: /live/cam/<handle>/
+      if (parts.length < 3 || parts[0].toLowerCase() !== "live" || parts[1].toLowerCase() !== "cam") return null;
+      const candidate = parts[2];
+      if (!HANDLE_RE.test(candidate)) return null;
+      return { platform, slug: candidate };
+    }
+
+    if (platform === "chaturbate") {
+      // Room page: /<username>/; optionally a profile tab such as /<username>/videos/.
+      if (parts.length < 1 || parts.length > 2) return null;
+      if (parts.length === 2 && !CHATURBATE_ROOM_TABS.has(parts[1].toLowerCase())) return null;
+      const candidate = parts[0];
+      if (!HANDLE_RE.test(candidate)) return null;
+      if (CHATURBATE_RESERVED.has(candidate.toLowerCase())) return null;
+      return { platform, slug: candidate };
+    }
+
+    // XHamsterLive / StripChat: room at /<username>, model page at /model/<username>.
     if (parts.length === 2 && parts[0].toLowerCase() === "model") parts = [parts[1]];
     if (parts.length !== 1) return null;
     const candidate = parts[0];
-    if (!/^[A-Za-z0-9_.-]{1,80}$/.test(candidate)) return null;
-    if (RESERVED.has(candidate.toLowerCase())) return null;
-    return candidate;
+    if (!HANDLE_RE.test(candidate)) return null;
+    if (XHLIVE_RESERVED.has(candidate.toLowerCase())) return null;
+    return { platform, slug: candidate };
   }
 
   // ── style ─────────────────────────────────────────────────────────
@@ -123,6 +179,7 @@
 
   // ── cached state ──────────────────────────────────────────────────
   let slug = null;
+  let platform = null;
   let roomId = null;
   let quality = "";
   let visible = GM_getValue("visible", true) !== false;
@@ -323,9 +380,10 @@
   }
   async function actSend(active) {
     const name = slug;
-    if (!name) return;
+    const targetPlatform = platform;
+    if (!name || !targetPlatform) return;
     const text = await apiGet("/api/v2/add", {
-      platform: "xhamsterlive",
+      platform: targetPlatform,
       name,
       active: active ? "true" : "false"
     });
@@ -367,13 +425,16 @@
     panel.style.display = hasRoom ? "flex" : "none";
     panel.classList.toggle("xhrec-hidden", !visible);
     toggleBtn.textContent = visible ? "✕" : "⏺";
-    if (hasRoom) toggleBtn.title = "XhRec — " + slug;
+    if (hasRoom) toggleBtn.title = "XhRec — " + (PLATFORM_LABELS[platform] || platform) + " / " + slug;
   }
 
   function syncRoute() {
-    const next = slugFromLocation();
-    if (next !== slug) {
-      slug = next;
+    const next = routeFromLocation();
+    const nextSlug = next ? next.slug : null;
+    const nextPlatform = next ? next.platform : null;
+    if (nextSlug !== slug || nextPlatform !== platform) {
+      slug = nextSlug;
+      platform = nextPlatform;
       roomId = null;
       quality = "";
       if (slug != null) {
@@ -381,7 +442,7 @@
       }
     }
     renderVisibility();
-    return slug;
+    return next;
   }
 
   toggleBtn.addEventListener("click", () => {
@@ -407,18 +468,19 @@
     refreshing = true;
     try {
       const d = await jsonGet("/dashboard");
-      if (slug !== current) return;
-      const wanted = current.toLowerCase();
+      if (!slug || !platform || slug !== current.slug || platform !== current.platform) return;
+      const wanted = current.slug.toLowerCase();
+      const wantedPlatform = current.platform;
       const room = (d.rooms || []).find(r =>
-        r.platform === "xhamsterlive" &&
+        r.platform === wantedPlatform &&
         (String(r.name || "").toLowerCase() === wanted ||
-          String(r.nativeId || "") === current)
+          String(r.nativeId || "").toLowerCase() === wanted)
       );
       if (!room) {
         roomId = null;
         quality = "";
-        setStatus(current + " — not tracked", null);
-        statusEl.title = "";
+        setStatus(current.slug + " — not tracked", null);
+        statusEl.title = (PLATFORM_LABELS[wantedPlatform] || wantedPlatform) + " · " + current.slug;
         return;
       }
       roomId = room.id;
@@ -466,7 +528,7 @@
           (d.spend.cap ? " / " + d.spend.cap : " / unlimited") +
           (d.spend.unsettled ? " · unsettled " + d.spend.unsettled : ""));
       }
-      statusEl.title = tips.join("\n");
+      statusEl.title = [(PLATFORM_LABELS[wantedPlatform] || wantedPlatform) + " · " + current.slug, ...tips].join("\n");
     } catch (e) {
       setStatus("offline — " + errorText(e), "offline");
       statusEl.title = SERVER;
