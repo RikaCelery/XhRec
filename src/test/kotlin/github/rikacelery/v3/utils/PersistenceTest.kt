@@ -30,7 +30,7 @@ class PersistenceTest {
         val first = CdnSelector("first")
         val second = CdnSelector("second")
         val store = PredictionStore(path, this, selectors = listOf(first, second))
-        first.acquire(CdnSelector.Kind.SEGMENT, listOf("shared.host")).success(1024)
+        first.acquire(CdnSelector.Kind.SEGMENT, listOf("shared.host")).success(1_048_576)
         second.recordFailure("shared.host", CdnSelector.Kind.PLAYLIST)
         store.stop()
 

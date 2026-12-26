@@ -124,7 +124,8 @@ private suspend fun CdnSelector.fetchUrls(
     val label = kind.name.lowercase()
     val remaining = linkedMapOf<String, String>()
     urls.forEach { url -> remaining.putIfAbsent(Url(url).host, url) }
-    val missing = mutableListOf<String>()
+    // Attribute a missing resource or rejected master credential only after a peer serves it.
+    val failedIfPeerSucceeds = mutableListOf<String>()
     var temporary: DriverError.Temporary? = null
     var missingStatus = 404
     var masterAuthError: DriverError.Expired? = null
@@ -159,17 +160,18 @@ private suspend fun CdnSelector.fetchUrls(
                 }
                 status in 200..299 -> {
                     lease.success(bytes.size.toLong())
-                    missing.forEach { recordFailure(it, kind) }
+                    failedIfPeerSucceeds.forEach { recordFailure(it, kind) }
                     return finalUrl to bytes
                 }
                 status == 401 || status == 403 -> {
                     val error = DriverError.Expired("$label HTTP $status")
                     if (kind != Kind.MASTER) throw error
+                    failedIfPeerSucceeds.add(lease.host)
                     masterAuthError = error
                 }
                 status == 404 || (kind == Kind.SEGMENT && status == 410) -> {
                     missingStatus = status
-                    if (status == 404) missing.add(lease.host)
+                    if (status == 404) failedIfPeerSucceeds.add(lease.host)
                 }
                 else -> {
                     lease.failure()

@@ -4,6 +4,8 @@ import github.rikacelery.v3.utils.CdnSelector.Kind.*
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class CdnSelectorPredictionTest {
@@ -51,7 +53,74 @@ class CdnSelectorPredictionTest {
         val stats = selector.snapshot().single()
         assertFalse(stats.cooling)
         assertEquals(0L, stats.totalErrors)
-        assertEquals(900.0, stats.estimatedMs)
+        assertTrue(assertNotNull(stats.estimatedMs) in 890.0..900.0)
+    }
+
+    @Test
+    fun smallSegmentSuccessUpdatesHealthAndLatencyButPreservesThroughput() {
+        sample(SEGMENT, "a", 200)
+        selector.recordFailure("a", SEGMENT)
+        sample(SEGMENT, "a", 40, 800)
+        sample(SEGMENT, "a", 40, 32_767)
+        val stat = selector.snapshot().single()
+        assertEquals(200.0, stat.estimatedMs)
+        assertFalse(stat.cooling)
+        assertEquals(0, stat.consecutiveFailures)
+        assertEquals(3L, stat.totalSuccesses)
+        assertEquals(0, stat.inFlight)
+        val histogram = StringBuilder()
+        assertNotNull(stat.segmentDuration).appendSeries(histogram, "fetch", "host=\"a\"")
+        assertTrue("fetch_count{host=\"a\"} 3" in histogram.toString())
+
+        sample(SEGMENT, "b", 40, 800)
+        assertNull(selector.snapshot().single { it.host == "b" }.estimatedMs)
+        // A host which has served only tiny files cannot monopolize cold-start exploration.
+        val picks = List(4) { selector.acquire(SEGMENT, hosts).use { it.host } }
+        assertEquals(hosts.toSet(), picks.toSet())
+        sample(SEGMENT, "b", 8, 32_768)
+        assertEquals(256.0, selector.snapshot().single { it.host == "b" }.estimatedMs)
+    }
+
+    @Test
+    fun transientSpikeIsSmoothedAndSuccessfulExplorationAcceleratesRecovery() {
+        sample(SEGMENT, "a", 150)
+        sample(SEGMENT, "b", 200)
+        sample(SEGMENT, "a", 3000)
+        val peak = assertNotNull(selector.snapshot().single { it.host == "a" }.estimatedMs)
+        assertTrue(peak in 1860.0..2288.0)
+        repeat(16) { selector.acquire(SEGMENT, hosts).use { assertEquals("b", it.host) } }
+        selector.acquire(SEGMENT, hosts).use {
+            assertEquals("a", it.host)
+            now += 150
+            it.success(1_048_576)
+        }
+        assertEquals((peak + 150) / 2, selector.snapshot().single { it.host == "a" }.estimatedMs)
+    }
+
+    @Test
+    fun consecutiveFailuresBackOffAcrossRestartAndSuccessResetsDelay() {
+        var pool = selector
+        fun failAndCheck(delay: Long) {
+            pool.recordFailure("a", SEGMENT)
+            now += delay - 1
+            assertTrue(pool.snapshot().single().cooling)
+            now++
+            assertFalse(pool.snapshot().single().cooling)
+        }
+        failAndCheck(5_000)
+        failAndCheck(15_000)
+        pool.recordFailure("a", SEGMENT)
+        val saved = pool.exportState()
+        pool = CdnSelector("pool", { now }, { now * 1_000_000 })
+        pool.importState(saved)
+        now += 29_999
+        assertTrue(pool.snapshot().single().cooling)
+        now++
+        assertFalse(pool.snapshot().single().cooling)
+        failAndCheck(60_000)
+        failAndCheck(60_000)
+        pool.acquire(SEGMENT, listOf("a")).success(800)
+        failAndCheck(5_000)
     }
 
     @Test

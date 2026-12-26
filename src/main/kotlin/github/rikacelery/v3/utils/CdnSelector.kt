@@ -48,27 +48,29 @@ class CdnSelector(
         }
         val choices = eligible.associateWith { entries.getOrPut(it) { Stat() } }
         val idle = choices.filterValues { it.inFlight == 0 }
-        val cold = idle.filterValues { it.estimate == null }
+        val cold = idle.filterValues { it.estimate == null && it.totalSuccesses == 0L }
         val baseline = choices.values.mapNotNull { it.estimate }.minOrNull() ?: 1.0
         val sequence = ++sequences[kind.ordinal]
+        val explore = cold.isEmpty() && sequence % 20L == 0L && idle.isNotEmpty() && choices.size > 1
         val host = when {
             cold.isNotEmpty() -> cold.minBy { it.value.lastPicked }.key
             // Periodically retry an idle host so an old slow sample can recover.
-            sequence % 20L == 0L && idle.isNotEmpty() -> idle.minBy { it.value.lastPicked }.key
-            else -> choices.minBy { (_, stat) ->
-                (stat.estimate ?: baseline) * (stat.inFlight + 1)
-            }.key
+            explore -> idle.minBy { it.value.lastPicked }.key
+            else -> choices.minWith(compareBy<Map.Entry<String, Stat>> {
+                (it.value.estimate ?: baseline) * (it.value.inFlight + 1)
+            }.thenBy { it.value.lastPicked }).key
         }
         val stat = choices.getValue(host)
         stat.lastPicked = sequence
         stat.inFlight++
-        return Lease(host, kind, nanoTime())
+        return Lease(host, kind, nanoTime(), explore)
     }
 
     inner class Lease internal constructor(
         val host: String,
         private val kind: Kind,
         private val start: Long,
+        private val exploration: Boolean,
     ) : AutoCloseable {
         private var finished = false
 
@@ -86,15 +88,21 @@ class CdnSelector(
                     recordFailure(host, kind)
                 } else if (bytes != null && bytes > 0) {
                     val millis = (nanoTime() - start).coerceAtLeast(1) / 1_000_000.0
-                    val sample = if (kind == Kind.SEGMENT) millis * 1_048_576 / bytes else millis
-                    // React immediately to a slowdown; smooth improvements over subsequent transfers.
-                    val weight = when {
-                        sample >= (stat.estimate ?: sample) -> 1.0
-                        stat.legacyPrior -> 0.75
-                        else -> 0.25
+                    // Small segment transfers mostly measure RTT (including fMP4 init headers).
+                    if (kind != Kind.SEGMENT || bytes >= MIN_THROUGHPUT_BYTES) {
+                        val sample = if (kind == Kind.SEGMENT) millis * 1_048_576 / bytes else millis
+                        val previous = stat.estimate
+                        stat.estimate = if (previous == null) sample else {
+                            val weight = when {
+                                stat.legacyPrior -> 0.75
+                                sample > previous -> 0.65
+                                exploration -> 0.5
+                                else -> 0.25
+                            }
+                            previous + weight * (sample - previous)
+                        }
+                        stat.legacyPrior = false
                     }
-                    stat.estimate = stat.estimate?.let { it * (1 - weight) + sample * weight } ?: sample
-                    stat.legacyPrior = false
                     stat.totalSuccesses++
                     stat.consecutiveFailures = 0
                     stat.cooldownUntil = 0
@@ -112,9 +120,9 @@ class CdnSelector(
     @Synchronized
     fun recordFailure(host: String, kind: Kind) {
         val stat = stats.getValue(kind).getOrPut(host) { Stat() }
-        stat.cooldownUntil = nowMillis() + COOLDOWN_MS
+        stat.cooldownUntil = nowMillis() + COOLDOWNS_MS[stat.consecutiveFailures.coerceAtMost(COOLDOWNS_MS.lastIndex)]
         stat.totalErrors++
-        stat.consecutiveFailures++
+        if (stat.consecutiveFailures < Int.MAX_VALUE) stat.consecutiveFailures++
     }
 
     data class HostSnapshot(
@@ -147,10 +155,11 @@ class CdnSelector(
         for ((kind, entries) in stats) {
             put(kind.name, buildJsonObject {
                 for ((host, stat) in entries) {
-                    if (stat.estimate == null && stat.cooldownUntil <= now) continue
+                    if (stat.estimate == null && stat.consecutiveFailures == 0 && stat.cooldownUntil <= now) continue
                     put(host, buildJsonObject {
                         stat.estimate?.let { put("estimate", it) }
                         if (stat.legacyPrior) put("legacyPrior", true)
+                        if (stat.consecutiveFailures > 0) put("consecutiveFailures", stat.consecutiveFailures)
                         if (stat.cooldownUntil > now) put("cooldownUntil", stat.cooldownUntil)
                     })
                 }
@@ -179,19 +188,23 @@ class CdnSelector(
                     ?.content?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
                 val key = if (legacy) "playlistCooldownUntil" else "cooldownUntil"
                 val until = (value[key] as? JsonPrimitive)?.content?.toLongOrNull()
-                    ?.takeIf { it > now }?.coerceAtMost(now + COOLDOWN_MS)
-                if (estimate == null && until == null) continue
+                    ?.takeIf { it > now }?.coerceAtMost(now + COOLDOWNS_MS.last())
+                val failures = (value[if (legacy) "playlistFailures" else "consecutiveFailures"] as? JsonPrimitive)
+                    ?.content?.toIntOrNull()?.coerceAtLeast(0) ?: if (until != null) 1 else 0
+                if (estimate == null && until == null && failures == 0) continue
                 val stat = entries.getOrPut(host) { Stat() }
                 if (stat.estimate == null && estimate != null) {
                     stat.estimate = estimate
                     stat.legacyPrior = legacy || value["legacyPrior"] == JsonPrimitive(true)
                 }
+                stat.consecutiveFailures = maxOf(stat.consecutiveFailures, failures)
                 if (until != null) stat.cooldownUntil = maxOf(stat.cooldownUntil, until)
             }
         }
     }
 
     private companion object {
-        const val COOLDOWN_MS = 30_000L
+        const val MIN_THROUGHPUT_BYTES = 32 * 1024L
+        val COOLDOWNS_MS = longArrayOf(5_000, 15_000, 30_000, 60_000)
     }
 }

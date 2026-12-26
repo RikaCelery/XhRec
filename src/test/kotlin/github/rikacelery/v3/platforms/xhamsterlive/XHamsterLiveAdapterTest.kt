@@ -335,8 +335,8 @@ class XHamsterLiveAdapterTest {
         assertEquals(listOf(XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST, hosts[0]), masters)
         masters.clear()
         val second = resolve("43")
-        assertEquals(listOf(hosts[1], XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST, hosts[0]), masters)
-        assertEquals(0L, a.cdnSelector.snapshot().single {
+        assertEquals(listOf(hosts[1], hosts[0]), masters)
+        assertEquals(1L, a.cdnSelector.snapshot().single {
             it.kind == CdnSelector.Kind.MASTER && it.host == XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST
         }.totalErrors)
         first.readWindow(null)
@@ -344,6 +344,22 @@ class XHamsterLiveAdapterTest {
         assertEquals("https://origin.example/part.mp4", first.readWindow(null).units.single().resource.value)
         first.close()
         second.close()
+    }
+
+    @Test
+    fun `master credentials rejected by every host leave pool health intact`() = runTest {
+        val requested = mutableSetOf<String>()
+        val a = adapter { req ->
+            requested.add(req.url.host)
+            val status = if (req.url.host == XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST) {
+                HttpStatusCode.Unauthorized
+            } else HttpStatusCode.Forbidden
+            respond("", status)
+        }
+        val result = a.media.resolve(SourceRequest(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42"), "720p"))
+        assertTrue(assertIs<SourceResult.Unavailable>(result).reason.contains("403"))
+        assertEquals((XHamsterLiveHosts.DEFAULT_HLS_HOSTS + XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST).toSet(), requested)
+        assertTrue(a.cdnSelector.snapshot().all { it.totalErrors == 0L && !it.cooling && it.inFlight == 0 })
     }
 
     @Test
