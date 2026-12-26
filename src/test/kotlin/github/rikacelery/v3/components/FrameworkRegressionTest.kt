@@ -219,7 +219,9 @@ class FrameworkRegressionTest {
                 }
             }
         }
-        val live = LiveEventSource(PlatformRegistry(listOf(adapter)), backgroundScope, tuning, bus) {}
+        // Keep one channel per batch here to exercise the original per-room reconnect semantics.
+        val live = LiveEventSource(PlatformRegistry(listOf(adapter)), backgroundScope, tuning, bus,
+            channelsPerSubscription = 1) {}
         val first = Room(1, ChannelRef(key, "one"))
         val second = Room(2, ChannelRef(ChannelKey(id, "b"), "two"))
         live.update(listOf(first))
