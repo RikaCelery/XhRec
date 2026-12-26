@@ -198,7 +198,13 @@ class SessionComponent(
                     coroutineScope {
                         val results = Channel<Pair<Long, DownloadResult>>(batch.size)
                         for ((i, unit) in batch.withIndex()) launch {
-                            val result = downloader.fetch(output.session, firstSeq + i, driver, unit.resource)
+                            val result = downloader.fetch(
+                                output.session,
+                                firstSeq + i,
+                                driver,
+                                unit.resource,
+                                detail = segmentDetail(unit)
+                            )
                             results.send(admitted[i] to result)
                         }
                         var committed = 0
@@ -228,6 +234,12 @@ class SessionComponent(
             if (lastProgress.elapsedNow() >= tuning.sessionStallTimeout) throw DriverError.Temporary("No media progress")
             read(control) { delay(tuning.playlistPollInterval) }
         }
+    }
+
+    private fun segmentDetail(unit: MediaUnit): String = when {
+        unit.position != null -> "seq=${unit.position.value}"
+        !unit.stableId.isNullOrBlank() -> "id=${unit.stableId.substringBefore('?').substringBefore('#').substringAfterLast('/')}"
+        else -> "media"
     }
 
     private class WriteFailure(cause: Throwable) : Exception(cause.message, cause)
@@ -275,7 +287,7 @@ class SessionComponent(
                     ready[init] = cached
                     continue
                 }
-                val bytes = when (val result = downloader.fetch(session, initIndex--, driver, init)) {
+                val bytes = when (val result = downloader.fetch(session, initIndex--, driver, init, detail = "init")) {
                     is DownloadResult.Success -> result.data
                     // A transport failure, including a driver-level PermanentUnit
                     // turned into Failed by the Downloader, stays retryable here.

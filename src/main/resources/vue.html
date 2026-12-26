@@ -623,10 +623,7 @@
                         :class="{'text-emerald-400': info.timeClass==='time-short', 'text-amber-400': info.timeClass==='time-medium', 'text-red-400 font-bold': info.timeClass==='time-long'}">
                         <span v-if="info.elapsedAbs !== null">[SERVER]:{{info.elapsedAbs}}s </span>[DOWN]:{{info.elapsed}}s
                     </span>
-                    <a :href="info.url" target="_blank" rel="noopener noreferrer"
-                        class="text-slate-400 hover:text-blue-400 underline decoration-slate-600 hover:decoration-blue-400 ml-2">
-                        {{info.url.split('?')[0].split('/').pop() || info.url}}
-                    </a>
+                    <span class="text-slate-400 ml-2">{{info.label}}</span>
                 </div>
             </div>
         </div>
@@ -1728,7 +1725,7 @@
                                     timeClass,
                                     elapsedAbs,
                                     elapsed,
-                                    url,
+                                    label: url,
                                     done: false
                                 });
                             });

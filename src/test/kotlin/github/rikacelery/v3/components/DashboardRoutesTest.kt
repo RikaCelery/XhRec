@@ -48,6 +48,8 @@ class DashboardRoutesTest {
             val html = root.bodyAsText()
             assertTrue("id=\"login\"" in html)
             assertTrue("/platforms" in html)
+            assertFalse("<a :href=\"info.url\"" in html)
+            assertTrue("{{info.label}}" in html)
 
             for (path in listOf("/dashboard", "/list", "/status", "/api/v2/list", "/api/v2/status", "/platforms")) {
                 assertEquals(HttpStatusCode.Unauthorized, client.get(path).status, "expected 401 for $path")
@@ -130,7 +132,16 @@ class DashboardRoutesTest {
                     override suspend fun readWindow(after: MediaPosition?): MediaWindow {
                         if (!emitted) {
                             emitted = true
-                            return MediaWindow(listOf(MediaUnit(ResourceRef("s1"), MediaPosition(timeline, "1"), "1")))
+                            return MediaWindow(
+                                listOf(
+                                    MediaUnit(
+                                        resource = ResourceRef("https://secret.example/s1?token=hide-me"),
+                                        position = MediaPosition(timeline, "2212"),
+                                        stableId = "2212",
+                                        initialization = ResourceRef("https://secret.example/init.mp4?token=hide-me")
+                                    )
+                                )
+                            )
                         }
                         awaitCancellation()
                     }
@@ -148,9 +159,16 @@ class DashboardRoutesTest {
                 )
             }
         }
+        val startedLabels = java.util.Collections.synchronizedList(mutableListOf<String>())
         val config = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path, "test")
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope, minOutputBytes = 0)
+        runtime.bus.installHook(object : github.rikacelery.v3.hooks.EventHook {
+            override suspend fun intercept(event: Any): Any {
+                if (event is DownloadStarted) startedLabels.add(event.url)
+                return event
+            }
+        })
         runtime.start()
         try {
             application { HttpServerComponent(config, runtime).installApplication(this) }
@@ -173,6 +191,12 @@ class DashboardRoutesTest {
 
             val metrics = client.get("/metrics?token=test").bodyAsText()
             assertTrue("xhrec_quality{roomId=\"${added.roomId}\",quality=\"960p\"} 1" in metrics)
+            withTimeout(5_000) {
+                while (synchronized(startedLabels) { startedLabels.size } < 2) delay(10)
+            }
+            val labels = synchronized(startedLabels) { startedLabels.toList() }
+            assertEquals(listOf("task=1/-1 [init]", "task=1/0 [seq=2212]"), labels)
+            assertTrue(labels.none { "hide-me" in it || "secret.example" in it })
 
             // Updating timeLimit while recording must not mistake "960p" != "highest" for a quality change.
             assertEquals(HttpStatusCode.OK, client.get("/limit?id=${added.roomId}&seconds=120&token=test").status)

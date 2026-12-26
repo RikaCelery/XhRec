@@ -31,9 +31,16 @@ class DownloaderComponent(
         return permits.withPermit { driver.fetch(target) }
     }
 
-    suspend fun fetch(session: SessionKey, index: Int, driver: SegmentedDriver, resource: ResourceRef): DownloadResult {
+    suspend fun fetch(
+        session: SessionKey,
+        index: Int,
+        driver: SegmentedDriver,
+        resource: ResourceRef,
+        detail: String? = null
+    ): DownloadResult {
         val id = session.room.value
-        val label = "${session.generation}/$index"
+        val taskLabel = "task=${session.generation}/$index"
+        val label = detail?.takeIf(String::isNotBlank)?.let { "$taskLabel [$it]" } ?: taskLabel
         val start = Instant.now()
         events.publish(DownloadStarted(id, index, label, start.toEpochMilli()))
         val result: DownloadResult = try {
