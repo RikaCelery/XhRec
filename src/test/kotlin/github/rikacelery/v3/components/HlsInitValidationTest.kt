@@ -84,6 +84,7 @@ class HlsInitValidationTest {
         writer: List<WriterHook> = emptyList(),
         batchSize: Int = 8,
         session: SessionKey = this@HlsInitValidationTest.session,
+        previous: WriteCheckpoint? = null,
     ): SessionResult {
         val channel = DataChannel()
         attachCapture(channel)
@@ -105,7 +106,7 @@ class HlsInitValidationTest {
                     timeline, "mp4", validator
                 ),
                 NegotiatedCapabilities(CutPrecision.COMPLETE_UNIT, OutputMode.INDEPENDENT, true),
-                null, SessionComponent.Control()
+                previous, SessionComponent.Control()
             ) {}
         } finally {
             writerComponent.stop()
@@ -522,6 +523,31 @@ class HlsInitValidationTest {
         assertEquals(listOf(true, false, false), data.map { it.initialization })
         assertEquals(1, messages.count { it is StreamStart })
         assertEquals(1, messages.count { it is StreamEnd })
+    }
+
+    @Test
+    fun `a restarted live sequence behind the old checkpoint restarts after the stall grace period`() = runTest {
+        val previousPosition = MediaPosition(timeline, "200")
+        val previous = WriteCheckpoint(FileKey(session, 0), 1, previousPosition)
+        var reads = 0
+        val driver = object : Driver() {
+            override val positioning = github.rikacelery.v3.platforms.xhamsterlive.XHamsterLivePositioning
+            override suspend fun readWindow(after: MediaPosition?): MediaWindow {
+                reads++
+                // The origin restarted numbering at 107..109 while the persisted checkpoint says 200.
+                return MediaWindow(listOf(107, 108, 109).map { unit(it, "I") }, ended = reads >= 5)
+            }
+        }
+        val result = record(
+            driver,
+            tuning = tuning.copy(sessionStallTimeout = 30.milliseconds, playlistPollInterval = 10.milliseconds),
+            previous = previous
+        )
+        assertNull(result.failure)
+        assertEquals(listOf("Im107m108m109"), contents())
+        assertEquals(listOf(EndReason.StreamEnd), events.filterIsInstance<FileReady>().map { it.reason })
+        assertEquals(1, messages.count { it is StreamStart })
+        assertEquals(listOf(true, false, false, false), messages.filterIsInstance<StreamData>().map { it.initialization })
     }
 
     @Test

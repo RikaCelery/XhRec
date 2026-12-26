@@ -176,13 +176,22 @@ class SessionComponent(
                             }
                         if (overlap) {
                             if (window.ended) break
-                            if (lastProgress.elapsedNow() >= tuning.sessionStallTimeout)
-                                throw DriverError.Temporary("No successor available")
-                            read(control) { delay(tuning.playlistPollInterval) }
-                            continue
+                            if (lastProgress.elapsedNow() >= tuning.sessionStallTimeout && window.units.isNotEmpty()) {
+                                // The origin can finish one media playlist and start another on the
+                                // same episode/timeline with lower sequence ids. Its whole window
+                                // then lies before the old checkpoint, so waiting for a "successor"
+                                // can never succeed. After a stall, treat it as a fresh numbering
+                                // generation and start a new file from this window.
+                                cursor = null
+                                window.units
+                            } else {
+                                read(control) { delay(tuning.playlistPollInterval) }
+                                continue
+                            }
+                        } else {
+                            check(!output.room.settings.requirements.requireResume) { "Cannot resume" }
+                            window.units
                         }
-                        check(!output.room.settings.requirements.requireResume) { "Cannot resume" }
-                        window.units
                     }
                 }
             } else window.units
