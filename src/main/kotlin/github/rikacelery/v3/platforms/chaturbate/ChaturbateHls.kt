@@ -1,5 +1,6 @@
 package github.rikacelery.v3.platforms.chaturbate
 
+import github.rikacelery.v3.platforms.hls.HlsEncryptionGuard
 import java.net.URI
 import kotlin.math.abs
 
@@ -36,6 +37,7 @@ object ChaturbateHls {
         m3u8Text.lineSequence().any { it.trim().startsWith("#EXT-X-STREAM-INF:") }
 
     fun parseMaster(m3u8Text: String, baseUrl: String? = null): ChaturbateMasterPlaylist {
+        HlsEncryptionGuard.rejectIfEncrypted(m3u8Text)
         val lines = m3u8Text.lines()
         val variants = mutableListOf<ChaturbateVariant>()
         var i = 0
@@ -85,6 +87,7 @@ object ChaturbateHls {
     }
 
     fun parseMedia(m3u8Text: String, baseUrl: String? = null): ChaturbateMediaPlaylist {
+        HlsEncryptionGuard.rejectIfEncrypted(m3u8Text)
         val lines = m3u8Text.lines()
         var mediaSequence = 0L
         var baseDiscontinuity = 0L

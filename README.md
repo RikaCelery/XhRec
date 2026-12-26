@@ -151,6 +151,18 @@ All domains can also be managed at runtime from the WebUI (network icon in the t
 `GET /config/hosts` / `POST /config/hosts`; changes are persisted to `xhrec.json` and applied live
 (WebSocket reconnects, CDN selection switches immediately).
 
+### DRM and encrypted HLS
+
+The Chaturbate and XHamsterLive adapters inspect `#EXT-X-KEY` / `#EXT-X-SESSION-KEY`
+at startup and on every media-playlist refresh. `SAMPLE-AES*`, CENC, and
+Widevine/FairPlay/PlayReady markers are rejected with a clear
+`DRM-protected stream, cannot record` error through the non-retryable
+`DriverError.PermanentUnit`; plain `AES-128` is also unsupported and rejected separately.
+fMP4 init segments are checked for encrypted `encv` / `enca` sample entries in `stsd`.
+Valid media written before a mid-stream switch is kept. No CDM, license request or
+decryption is implemented; this HLS metadata check does not apply to the ManyVids Agora
+RTC path.
+
 ### ManyVids RTC adapter
 
 The `platform-framework` registry includes the `manyvids` platform. Its proxy is a

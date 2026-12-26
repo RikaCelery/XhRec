@@ -78,6 +78,19 @@ class XHamsterLiveM3u8Test {
     }
 
     @Test
+    fun `parseMaster and parseMedia reject DRM before parsing segments`() {
+        val drm = "METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\""
+        val masterError = assertFailsWith<DriverError.PermanentUnit> {
+            XHamsterLiveM3u8.parseMaster("#EXTM3U\n#EXT-X-SESSION-KEY:$drm\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n720p.m3u8")
+        }
+        assertTrue(masterError.message!!.contains("DRM-protected stream"))
+        val mediaError = assertFailsWith<DriverError.PermanentUnit> {
+            XHamsterLiveM3u8.parseMedia("#EXTM3U\n#EXT-X-KEY:$drm\n#EXT-X-MAP:URI=\"init.mp4\"\nsegment.mp4", key)
+        }
+        assertTrue(mediaError.message!!.contains("SAMPLE-AES"))
+    }
+
+    @Test
     fun `positioning compares numeric ids and aligns successor gap and unknown`() {
         val channel = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
         val t1 = TimelineKey(EpisodeKey(channel, "public-1"), "720p")

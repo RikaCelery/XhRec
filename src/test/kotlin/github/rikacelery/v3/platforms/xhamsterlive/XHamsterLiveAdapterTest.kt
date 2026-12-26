@@ -9,6 +9,7 @@ import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.exceptions.RenameException
 import github.rikacelery.v3.hooks.EventHook
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.platforms.hls.fmp4InitSegment
 import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.HttpClientProvider
 import io.ktor.client.HttpClient
@@ -521,5 +522,53 @@ class XHamsterLiveAdapterTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `resolver surfaces DRM master key as permanent error rather than unavailable`() = runTest {
+        val a = adapter { _ ->
+            respond(
+                "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n720p.m3u8",
+                HttpStatusCode.OK
+            )
+        }
+        val error = assertFailsWith<DriverError.PermanentUnit> {
+            a.media.resolve(SourceRequest(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42"), "720p"))
+        }
+        assertTrue(error.message!!.contains("DRM-protected stream"))
+        a.close()
+    }
+
+    @Test
+    fun `segmented driver rejects encrypted fMP4 init before accepting media`() = runTest {
+        val init = fmp4InitSegment("avc1", "enca")
+        val requested = mutableListOf<String>()
+        val provider = mockProvider { req ->
+            val path = req.url.encodedPath
+            requested.add(path)
+            when {
+                path.endsWith("/live.m3u8") -> respond(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\npart.mp4\n",
+                    HttpStatusCode.OK
+                )
+                path.endsWith("/init.mp4") -> respond(init, HttpStatusCode.OK)
+                path.endsWith("/part.mp4") -> respond("PART", HttpStatusCode.OK)
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val channel = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val driver = XHamsterLiveSegmentedDriver(
+            variantUrl = "https://cdn.example/live.m3u8",
+            hlsHosts = listOf("cdn.example"),
+            decryptKey = key,
+            timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
+            httpClientProvider = provider,
+            cdnSelector = CdnSelector("test")
+        )
+        val error = assertFailsWith<DriverError.PermanentUnit> { driver.readWindow(null) }
+        assertTrue(error.message!!.contains("DRM-protected stream"))
+        assertTrue(error.message!!.contains("enca"))
+        assertFalse(requested.any { it.endsWith("/part.mp4") }, "media must not be fetched after DRM detection")
+        driver.close()
     }
 }

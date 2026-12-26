@@ -8,6 +8,7 @@ import github.rikacelery.v3.events.*
 import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.hooks.EventHook
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.platforms.hls.fmp4InitSegment
 import github.rikacelery.v3.platforms.xhamsterlive.MouflonDecrypter
 import github.rikacelery.v3.platforms.xhamsterlive.XHAMSTERLIVE_PLATFORM_ID
 import github.rikacelery.v3.platforms.xhamsterlive.XHamsterLiveAdapter
@@ -821,5 +822,69 @@ class ChaturbateAdapterTest {
         assertEquals(2, ajax.get())
         (result.source.driver as SegmentedDriver).close()
         a.close()
+    }
+
+    @Test
+    fun `segmented driver rejects encrypted fMP4 init as a permanent error`() = runTest {
+        val init = fmp4InitSegment("encv", "mp4a")
+        val requested = mutableListOf<String>()
+        val provider = mockProvider { req ->
+            val path = req.url.encodedPath
+            requested.add(path)
+            when {
+                path.endsWith("/live/playlist_sfm4s.m3u8") -> respond(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg_1.m4s\n",
+                    HttpStatusCode.OK
+                )
+                path.endsWith("/live/init.mp4") -> respond(init, HttpStatusCode.OK)
+                path.endsWith("/live/seg_1.m4s") -> respond("S1", HttpStatusCode.OK)
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val channel = ChannelKey(CHATURBATE_PLATFORM_ID, "cb")
+        val driver = ChaturbateSegmentedDriver(
+            variantUrl = "https://edge.example/live/playlist_sfm4s.m3u8",
+            timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
+            httpClientProvider = provider
+        )
+        val error = assertFailsWith<DriverError.PermanentUnit> { driver.readWindow(null) }
+        assertTrue(error.message!!.contains("DRM-protected stream"))
+        assertTrue(error.message!!.contains("encv"))
+        assertFalse(requested.any { it.endsWith("seg_1.m4s") }, "media must not be fetched after DRM detection")
+        driver.close()
+    }
+
+    @Test
+    fun `segmented driver rejects a midstream playlist switch to DRM without downloading new media`() = runTest {
+        val calls = AtomicInteger()
+        val requested = mutableListOf<String>()
+        val provider = mockProvider { req ->
+            val path = req.url.encodedPath
+            requested.add(path)
+            when {
+                path.endsWith("/live/playlist.m3u8") && calls.incrementAndGet() == 1 -> respond(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg_1.ts\n",
+                    HttpStatusCode.OK
+                )
+                path.endsWith("/live/playlist.m3u8") -> respond(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:2.0,\nseg_2.ts\n",
+                    HttpStatusCode.OK
+                )
+                path.endsWith("seg_2.ts") -> respond("S2", HttpStatusCode.OK)
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val channel = ChannelKey(CHATURBATE_PLATFORM_ID, "cb")
+        val driver = ChaturbateSegmentedDriver(
+            variantUrl = "https://edge.example/live/playlist.m3u8",
+            timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
+            httpClientProvider = provider
+        )
+        assertEquals("seg_1.ts", driver.readWindow(null).units.single().resource.value.substringAfterLast('/'))
+        val error = assertFailsWith<DriverError.PermanentUnit> { driver.readWindow(null) }
+        assertTrue(error.message!!.contains("DRM-protected stream"))
+        assertTrue(error.message!!.contains("SAMPLE-AES"))
+        assertFalse(requested.any { it.endsWith("seg_2.ts") })
+        driver.close()
     }
 }

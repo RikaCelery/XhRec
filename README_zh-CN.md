@@ -141,6 +141,16 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 所有域名也可以在运行时通过 WebUI（工具栏网络图标）或 `GET /config/hosts` / `POST /config/hosts` 管理，
 修改会持久化到 `xhrec.json` 并即时生效（WebSocket 自动重连，CDN 优选立即切换）。
 
+### DRM 与加密 HLS
+
+Chaturbate 和 XHamsterLive 适配器会在开始及每次刷新媒体播放列表时检查
+`#EXT-X-KEY` / `#EXT-X-SESSION-KEY`。`SAMPLE-AES*`、CENC、Widevine/FairPlay/PlayReady
+标识会得到明确的 `DRM-protected stream, cannot record` 错误并以非重试的
+`DriverError.PermanentUnit` 结束会话；普通 `AES-128` 同样不支持，但以独立原因拒绝。
+fMP4 初始化分段还会检查 `stsd` 里的 `encv` / `enca` 加密 sample entry。切换前已写入
+的有效录制会保留。这里不做 CDM、许可证申请或解密；ManyVids 的 Agora RTC 链路不适用
+这套 HLS 标签检查。
+
 ### ManyVids RTC 适配器
 
 `platform-framework` 注册了 `manyvids` 平台。ManyVids 代理是**独立部署的常驻 Go

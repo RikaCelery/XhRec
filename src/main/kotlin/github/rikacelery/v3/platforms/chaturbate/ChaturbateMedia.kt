@@ -1,6 +1,7 @@
 package github.rikacelery.v3.platforms.chaturbate
 
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.platforms.hls.HlsEncryptionGuard
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HttpClientProvider
 import io.ktor.client.request.get
@@ -9,6 +10,7 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.toByteArray
 import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
+import java.util.concurrent.ConcurrentHashMap
 
 object ChaturbatePositioning : Positioning {
     override fun compare(a: MediaPosition, b: MediaPosition): PositionOrder {
@@ -56,13 +58,15 @@ class ChaturbateSegmentedDriver(
     }
     private var prefetched: MediaWindow? = initialWindow
     private var lastMaxSeq: Long? = initialWindow?.units?.mapNotNull { it.position?.value?.toLongOrNull() }?.maxOrNull()
+    private val verifiedInits = ConcurrentHashMap<String, ByteArray>()
 
     override val positioning: Positioning = ChaturbatePositioning
 
     override suspend fun readWindow(after: MediaPosition?): MediaWindow {
-        prefetched?.let {
+        prefetched?.let { window ->
             prefetched = null
-            return it
+            verifyInits(window)
+            return window
         }
         val response = try {
             playlistClient.get(variantUrl) {
@@ -87,10 +91,13 @@ class ChaturbateSegmentedDriver(
             throw DriverError.Expired("HLS media sequence reset")
         }
         if (maxSeq != null) lastMaxSeq = maxSeq
-        return toMediaWindow(parsed, timeline)
+        val window = toMediaWindow(parsed, timeline)
+        verifyInits(window)
+        return window
     }
 
     override suspend fun fetch(resource: ResourceRef): ByteArray {
+        verifiedInits[resource.value]?.let { return it }
         val response = try {
             segmentClient.get(resource.value) {
                 header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
@@ -107,6 +114,22 @@ class ChaturbateSegmentedDriver(
             401, 403 -> throw DriverError.Expired("segment HTTP $status")
             404, 410 -> throw DriverError.PermanentUnit("segment HTTP $status")
             else -> throw DriverError.Temporary("segment HTTP $status")
+        }
+    }
+
+    /**
+     * Validate fMP4 init segments from readWindow so an encrypted sample entry
+     * becomes a non-retryable driver error before any media segment is accepted.
+     * The verified bytes are reused when the session asks fetch() for the init.
+     */
+    private suspend fun verifyInits(window: MediaWindow) {
+        val seen = mutableSetOf<String>()
+        for (unit in window.units) {
+            val url = unit.initialization?.value ?: continue
+            if (!seen.add(url) || verifiedInits.containsKey(url)) continue
+            val bytes = fetch(ResourceRef(url))
+            HlsEncryptionGuard.rejectIfEncryptedInitSegment(bytes)
+            verifiedInits[url] = bytes
         }
     }
 

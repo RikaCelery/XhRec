@@ -1,5 +1,6 @@
 package github.rikacelery.v3.platforms.xhamsterlive
 
+import github.rikacelery.v3.platforms.hls.HlsEncryptionGuard
 import java.net.URI
 import java.util.Base64
 import kotlin.math.abs
@@ -58,6 +59,7 @@ object XHamsterLiveM3u8 {
         segmentIdRegex.find(url)?.groupValues?.get(1)?.toLongOrNull()
 
     fun parseMedia(m3u8Text: String, decryptKey: String, baseUrl: String? = null): ParsedMediaPlaylist {
+        HlsEncryptionGuard.rejectIfEncrypted(m3u8Text)
         val lines = m3u8Text.lines()
         val initRaw = lines.firstNotNullOfOrNull { line ->
             mapUriRegex.find(line.trim())?.groupValues?.get(1)
@@ -92,6 +94,7 @@ object XHamsterLiveM3u8 {
     }
 
     fun parseMaster(m3u8Text: String): MasterPlaylist {
+        HlsEncryptionGuard.rejectIfEncrypted(m3u8Text)
         val lines = m3u8Text.lines()
         val pschKeys = mutableListOf<String>()
         val variants = mutableListOf<VariantStream>()

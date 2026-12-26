@@ -93,6 +93,23 @@ class ChaturbateHlsTest {
     }
 
     @Test
+    fun `parseMaster and parseMedia reject protected HLS as non retryable`() {
+        val drm = "METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\""
+        val masterError = assertFailsWith<DriverError.PermanentUnit> {
+            ChaturbateHls.parseMaster("#EXTM3U\n#EXT-X-SESSION-KEY:$drm\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8")
+        }
+        assertTrue(masterError.message!!.contains("DRM-protected stream"))
+        val mediaError = assertFailsWith<DriverError.PermanentUnit> {
+            ChaturbateHls.parseMedia("#EXTM3U\n#EXT-X-KEY:$drm\n#EXTINF:2,\nsegment.m4s")
+        }
+        assertTrue(mediaError.message!!.contains("SAMPLE-AES"))
+        val aesError = assertFailsWith<DriverError.PermanentUnit> {
+            ChaturbateHls.parseMedia("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:2,\nsegment.ts")
+        }
+        assertTrue(aesError.message!!.contains("AES-128"))
+    }
+
+    @Test
     fun `cmafFallbackUrl transforms legacy live paths to live-c-fhls`() {
         val legacy = "https://edge-hls.doppiocdn.com/live-hls/amlst:alice/playlist.m3u8"
         assertEquals(
