@@ -46,7 +46,15 @@ data class SourceCapabilities(
     val stablePositions: Boolean = false,
     val independentlyDecodable: Boolean = false,
 )
-data class MediaSource(val resource: ResourceRef, val driver: MediaDriver, val capabilities: SourceCapabilities, val timeline: TimelineKey? = null, val extension: String = "bin", val initializationValidator: InitializationValidator? = null) {
+data class MediaSource(
+    val resource: ResourceRef,
+    val driver: MediaDriver,
+    val capabilities: SourceCapabilities,
+    val timeline: TimelineKey? = null,
+    val extension: String = "bin",
+    val initializationValidator: InitializationValidator? = null,
+    val quality: String? = null
+) {
     init { require(extension.matches(Regex("[a-zA-Z0-9]{1,12}"))) }
 }
 data class WriterCapabilities(val unitCut: Boolean = false, val independentFiles: Boolean = false, val rawArchive: Boolean = false)

@@ -73,7 +73,7 @@ fun Route.dashboardRoutes(runtime: RecorderRuntime) {
                                 else -> session.state.name
                             })
                             put("active", session?.state == SchedulerState.Recording)
-                            put("quality", session?.quality.orEmpty())
+                            put("quality", if (session?.state == SchedulerState.Recording) session.quality else "")
                             put("startTime", if (session?.state == SchedulerState.Recording) {
                                 runtime.metrics.recordingStartTime(room.id) ?: 0L
                             } else 0L)

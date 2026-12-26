@@ -113,4 +113,79 @@ class DashboardRoutesTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `dashboard status and metrics expose effective resolved quality without restarting on limit edits`() = testApplication {
+        val resolveCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val adapter = object : PlatformAdapter {
+            override val id = PlatformId("qmock")
+            override val channels = ChannelResolver { ChannelRef(ChannelKey(id, it), it) }
+            override val media = MediaSourceResolver { request ->
+                resolveCount.incrementAndGet()
+                val ep = EpisodeKey(request.channel, "live-1")
+                val timeline = TimelineKey(ep, "960p")
+                val driver = object : SegmentedDriver {
+                    override val positioning: Positioning? = null
+                    private var emitted = false
+                    override suspend fun readWindow(after: MediaPosition?): MediaWindow {
+                        if (!emitted) {
+                            emitted = true
+                            return MediaWindow(listOf(MediaUnit(ResourceRef("s1"), MediaPosition(timeline, "1"), "1")))
+                        }
+                        awaitCancellation()
+                    }
+                    override suspend fun fetch(resource: ResourceRef): ByteArray = "DATA".encodeToByteArray()
+                }
+                SourceResult.Available(
+                    MediaSource(
+                        resource = ResourceRef("live"),
+                        driver = driver,
+                        capabilities = SourceCapabilities(completeUnits = true, stablePositions = true, independentlyDecodable = true),
+                        timeline = timeline,
+                        extension = "ts",
+                        quality = "960p"
+                    )
+                )
+            }
+        }
+        val config = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path, "test")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope, minOutputBytes = 0)
+        runtime.start()
+        try {
+            application { HttpServerComponent(config, runtime).installApplication(this) }
+            val added = runtime.requests.request<RoomAddedResponse>(
+                AddRoom(adapter.id, "qroom", armed = true)
+            )
+            withTimeout(5_000) {
+                while (runtime.scheduler.snapshot().firstOrNull { it.roomId == added.roomId }?.state != SchedulerState.Recording) {
+                    delay(10)
+                }
+            }
+            val dashboard = Json.parseToJsonElement(client.get("/dashboard?token=test").bodyAsText()).jsonObject
+            assertEquals("highest", dashboard.getValue("rooms").jsonArray.single().jsonObject["quality"]?.jsonPrimitive?.content)
+            val session = dashboard.getValue("listv2").jsonArray.single().jsonObject.getValue("session").jsonObject
+            assertEquals(true, session["active"]?.jsonPrimitive?.boolean)
+            assertEquals("960p", session["quality"]?.jsonPrimitive?.content)
+
+            val v2Status = Json.parseToJsonElement(client.get("/api/v2/status?token=test").bodyAsText()).jsonArray.single().jsonObject
+            assertEquals("960p", v2Status["quality"]?.jsonPrimitive?.content)
+
+            val metrics = client.get("/metrics?token=test").bodyAsText()
+            assertTrue("xhrec_quality{roomId=\"${added.roomId}\",quality=\"960p\"} 1" in metrics)
+
+            // Updating timeLimit while recording must not mistake "960p" != "highest" for a quality change.
+            assertEquals(HttpStatusCode.OK, client.get("/limit?id=${added.roomId}&seconds=120&token=test").status)
+            delay(50)
+            assertEquals(1, resolveCount.get())
+            val afterDashboard = Json.parseToJsonElement(client.get("/dashboard?token=test").bodyAsText()).jsonObject
+            assertEquals(
+                "960p",
+                afterDashboard.getValue("listv2").jsonArray.single().jsonObject.getValue("session").jsonObject["quality"]?.jsonPrimitive?.content
+            )
+        } finally {
+            runtime.stop()
+            scope.cancel()
+        }
+    }
 }

@@ -547,8 +547,10 @@ class XHamsterLiveAdapterTest {
             withTimeout(5.seconds) {
                 while (events.filterIsInstance<FileReady>().size < 2) delay(10)
             }
-            val files = events.filterIsInstance<FileReady>().map { it.file.readText() }
+            val readyFiles = events.filterIsInstance<FileReady>()
+            val files = readyFiles.map { it.file.readText() }
             assertEquals(listOf("INITSEG1", "INITSEG3"), files)
+            assertEquals(listOf("720p", "720p"), readyFiles.map { it.quality })
             assertEquals(2, masterCalls.get())
             assertTrue(events.any { it is SegmentGapDetected })
             runtime.stop()

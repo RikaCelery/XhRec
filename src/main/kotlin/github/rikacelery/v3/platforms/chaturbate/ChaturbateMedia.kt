@@ -206,6 +206,7 @@ class ChaturbateMediaSourceResolver(
         val entryText = entryRes.bodyAsChannel().toByteArray().decodeToString()
         val variantUrl: String
         val variantName: String
+        val resolvedQuality: String?
         val initialParsed: ChaturbateMediaPlaylist
         if (ChaturbateHls.isMasterPlaylist(entryText)) {
             val master = ChaturbateHls.parseMaster(entryText, entryUrl)
@@ -213,6 +214,7 @@ class ChaturbateMediaSourceResolver(
                 ?: return SourceResult.Unavailable("no playable variant")
             variantUrl = variant.url
             variantName = variant.name.ifBlank { "default" }
+            resolvedQuality = variant.name.ifBlank { null }
             val mediaRes = try {
                 probeClient.get(variantUrl) {
                     header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
@@ -231,6 +233,7 @@ class ChaturbateMediaSourceResolver(
         } else {
             variantUrl = entryUrl
             variantName = "default"
+            resolvedQuality = "source"
             initialParsed = ChaturbateHls.parseMedia(entryText, entryUrl)
         }
 
@@ -261,7 +264,8 @@ class ChaturbateMediaSourceResolver(
                 extension = initialParsed.containerExtension,
                 initializationValidator = InitializationValidator {
                     HlsEncryptionGuard.initRejectionReason(it)
-                }
+                },
+                quality = resolvedQuality
             )
         )
     }

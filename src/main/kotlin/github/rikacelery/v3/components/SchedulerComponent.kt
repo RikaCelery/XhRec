@@ -61,6 +61,7 @@ class SchedulerComponent(
         var restart = false
         var preserveCursor = false
         var activeQuality: String? = null
+        var effectiveQuality: String? = null
         var retry: Job? = null
         var removed = false
         var precision: String? = null
@@ -86,11 +87,12 @@ class SchedulerComponent(
     private fun state(entry: Entry, state: SchedulerState, error: String? = null) {
         val room = entry.room
         val status = entry.observation?.state ?: LiveState.UNKNOWN
-        views[room.id] = RoomSession(room.id, state, status, room.settings.quality, entry.precision, error, entry.observation?.accessKind)
+        val displayedQuality = entry.effectiveQuality ?: room.settings.quality
+        views[room.id] = RoomSession(room.id, state, status, displayedQuality, entry.precision, error, entry.observation?.accessKind)
         RoomStateRegistry.update(room.id) {
             platform = room.channel.key.platform.value
             this.status = status.name
-            quality = room.settings.quality
+            quality = displayedQuality
             armed = room.armed
             schedulerState = state.name
             sessionActive = state == SchedulerState.Recording
@@ -268,6 +270,7 @@ class SchedulerComponent(
                 entry.control = control
                 entry.running = key
                 entry.activeQuality = room.settings.quality
+                entry.effectiveQuality = msg.source.quality?.takeIf(String::isNotBlank)
                 entry.precision = caps.cut.name
                 entry.checkpoint = null
                 sessionScope.launch {
@@ -296,7 +299,7 @@ class SchedulerComponent(
                 val entry = entries[msg.session.room.value] ?: return
                 if (!entry.guard.accepts(msg.session)) return
                 if (entry.control?.stopped == null) state(entry, SchedulerState.Recording)
-                eventBus.publish(RecordingStarted(entry.room.id, entry.room.settings.quality))
+                eventBus.publish(RecordingStarted(entry.room.id, entry.effectiveQuality ?: entry.room.settings.quality))
             }
             is Finished -> {
                 val id = msg.session.room.value
@@ -307,6 +310,7 @@ class SchedulerComponent(
                 entry.control = null
                 entry.precision = null
                 entry.activeQuality = null
+                entry.effectiveQuality = null
                 val result = msg.result
                 val restart = entry.restart
                 val preserve = entry.preserveCursor

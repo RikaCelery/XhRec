@@ -294,7 +294,8 @@ class XHamsterLiveMediaSourceResolver(
                 extension = "mp4",
                 initializationValidator = InitializationValidator {
                     HlsEncryptionGuard.initRejectionReason(it)
-                }
+                },
+                quality = variant.name.ifBlank { null }
             )
         )
     }

@@ -326,7 +326,8 @@ class SessionComponent(
             val key = FileKey(session, ordinal++)
             pendingOpenKey = key
             try {
-                writeCommand(StreamStart(room.id, room.name, Instant.now(), room.settings.quality,
+                val effectiveQuality = source.quality?.takeIf(String::isNotBlank) ?: room.settings.quality
+                writeCommand(StreamStart(room.id, room.name, Instant.now(), effectiveQuality,
                     key, CompletableDeferred(), source.extension))
             } finally {
                 if (!writerFailed) pendingOpenKey = null

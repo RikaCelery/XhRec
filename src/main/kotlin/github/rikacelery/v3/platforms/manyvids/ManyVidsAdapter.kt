@@ -120,7 +120,8 @@ class ManyVidsAdapter(
                             independentlyDecodable = false
                         ),
                         timeline = null,
-                        extension = "ts"
+                        extension = "ts",
+                        quality = "source"
                     )
                 )
             }

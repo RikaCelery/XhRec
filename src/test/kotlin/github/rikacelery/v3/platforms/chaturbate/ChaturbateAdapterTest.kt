@@ -599,15 +599,18 @@ class ChaturbateAdapterTest {
             val f1 = withTimeout(5.seconds) { readyCh.receive() }
             val e1 = withTimeout(5.seconds) { exitCh.receive() }
             assertEquals("mp4", f1.file.extension)
+            assertEquals("720p", f1.quality)
             assertEquals("I720S10", f1.file.readText())
             assertEquals("10", e1.checkpoint?.position?.value)
 
             val f2 = withTimeout(5.seconds) { readyCh.receive() }
+            assertEquals("720p", f2.quality)
             assertEquals("I720S12", f2.file.readText())
             assertTrue(synchronized(events) { events.any { it is SegmentGapDetected } })
 
             runtime.requests.request<OkResponse>(SetRoomQuality(room.roomId, "360p"))
             val f3 = withTimeout(5.seconds) { readyCh.receive() }
+            assertEquals("360p", f3.quality)
             assertEquals("I360S5", f3.file.readText())
             assertEquals(3, masterCalls.get())
             runtime.stop()
