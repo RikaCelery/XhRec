@@ -5,6 +5,7 @@ import github.rikacelery.v3.core.EventBus
 import github.rikacelery.v3.core.PipelineMetrics
 import github.rikacelery.v3.core.RoomStateRegistry
 import github.rikacelery.v3.events.*
+import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.HttpConnectionStats
 import github.rikacelery.v3.utils.ModelSchedule
 import kotlinx.coroutines.CoroutineScope
@@ -52,7 +53,8 @@ data class RoomMetrics(
 
 class MetricComponent(
     eventBus: EventBus,
-    parentScope: CoroutineScope
+    parentScope: CoroutineScope,
+    private val cdnSelectors: List<CdnSelector> = emptyList()
 ) : Actor<MetricMsg>("MetricComponent", eventBus, parentScope) {
 
     private val metrics = ConcurrentHashMap<Long, RoomMetrics>()
@@ -280,15 +282,44 @@ class MetricComponent(
             "Bytes downloaded in the current recording session (resets when a session starts)",
             "counter"
         )
-        family("xhrec_cdn_cooldown", "CDN host cooling down for segment downloads (1) or not (0)", "gauge")
         family("xhrec_room_cut_total", "File cuts, by reason", "counter")
         family("xhrec_room_recordings_stopped_total", "Recording sessions that ended, by reason", "counter")
-        family("xhrec_cdn_estimated_duration_ms", "CDN host estimated duration at current time", "gauge")
-        family("xhrec_cdn_confidence", "CDN host prediction confidence (0-1)", "gauge")
-        family("xhrec_cdn_total_successes", "CDN host total successful downloads", "counter")
-        family("xhrec_cdn_total_errors", "CDN host total errors", "counter")
-        family("xhrec_cdn_playlist_failures", "CDN host consecutive playlist fetch failures", "gauge")
-        family("xhrec_cdn_playlist_cooldown", "CDN host cooling down for playlists (1) or not (0)", "gauge")
+        family("xhrec_cdn_estimated_duration_ms", "Estimated master or media playlist fetch time in milliseconds", "gauge")
+        family("xhrec_cdn_segment_ms_per_mib", "Estimated segment transfer time per MiB", "gauge")
+        family("xhrec_cdn_in_flight", "Outstanding requests per CDN host and request kind", "gauge")
+        family("xhrec_cdn_cooldown", "Whether a CDN host is cooling down for this request kind", "gauge")
+        family("xhrec_cdn_total_successes", "Successful requests per CDN host and request kind", "counter")
+        family("xhrec_cdn_total_errors", "Failures attributed to each CDN host and request kind", "counter")
+        family("xhrec_cdn_playlist_failures", "Consecutive media playlist failures attributed to this host", "gauge")
+        family("xhrec_cdn_playlist_cooldown", "Whether a host is cooling down for media playlists", "gauge")
+        family("xhrec_cdn_segments_served_total", "Segments served by this CDN host", "counter")
+        family("xhrec_cdn_segment_failures_total", "Segment failures attributed to this CDN host", "counter")
+        family("xhrec_cdn_segment_duration_seconds", "Actual segment fetch time per CDN host", "histogram")
+
+        fun escape(value: String) = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        for (selector in cdnSelectors) {
+            for (host in selector.snapshot()) {
+                val labels = "pool=\"${escape(selector.pool)}\",host=\"${escape(host.host)}\""
+                val byKind = "$labels,kind=\"${host.kind.name.lowercase()}\""
+                val cooling = if (host.cooling) 1 else 0
+                sb.appendLine("xhrec_cdn_in_flight{$byKind} ${host.inFlight}")
+                sb.appendLine("xhrec_cdn_cooldown{$byKind} $cooling")
+                sb.appendLine("xhrec_cdn_total_successes{$byKind} ${host.totalSuccesses}")
+                sb.appendLine("xhrec_cdn_total_errors{$byKind} ${host.totalErrors}")
+                if (host.kind == CdnSelector.Kind.SEGMENT) {
+                    host.estimatedMs?.let { sb.appendLine("xhrec_cdn_segment_ms_per_mib{$labels} $it") }
+                    sb.appendLine("xhrec_cdn_segments_served_total{$labels} ${host.totalSuccesses}")
+                    sb.appendLine("xhrec_cdn_segment_failures_total{$labels} ${host.totalErrors}")
+                    host.segmentDuration?.appendSeries(sb, "xhrec_cdn_segment_duration_seconds", labels)
+                } else {
+                    host.estimatedMs?.let { sb.appendLine("xhrec_cdn_estimated_duration_ms{$byKind} $it") }
+                    if (host.kind == CdnSelector.Kind.PLAYLIST) {
+                        sb.appendLine("xhrec_cdn_playlist_failures{$labels} ${host.consecutiveFailures}")
+                        sb.appendLine("xhrec_cdn_playlist_cooldown{$labels} $cooling")
+                    }
+                }
+            }
+        }
 
         metrics.forEach { (roomId, m) ->
             val total = m.proxyCount.get() + m.directCount.get()

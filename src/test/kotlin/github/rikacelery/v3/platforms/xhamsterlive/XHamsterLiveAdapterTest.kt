@@ -9,6 +9,7 @@ import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.exceptions.RenameException
 import github.rikacelery.v3.hooks.EventHook
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.HttpClientProvider
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -266,6 +267,150 @@ class XHamsterLiveAdapterTest {
                 setOf(ch), tracker, version
             ).isEmpty()
         )
+    }
+
+    @Test
+    fun `media retries distinct hosts and resolves relative paths against successful requests`() = runTest {
+        val hosts = XHamsterLiveHosts.DEFAULT_HLS_HOSTS
+        val requests = mutableListOf<String>()
+        val a = adapter { req ->
+            val url = req.url
+            requests.add(url.toString())
+            when {
+                url.encodedPath.endsWith("_auto.m3u8") && url.host == hosts[0] ->
+                    respond("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\n../video/live.m3u8?sig=a%2Fb")
+                url.encodedPath.endsWith("live.m3u8") && url.host == hosts[1] ->
+                    respond("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\npart.mp4?sig=a%2Fb")
+                url.encodedPath.endsWith(".mp4") && url.host == hosts[0] -> respond("data")
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        assertEquals(listOf("media-hls.doppiocdn.org", "media-hls.doppiocdn.net"), hosts)
+        val request = SourceRequest(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42"), "720p")
+        val source = assertIs<SourceResult.Available>(a.media.resolve(request)).source
+        assertTrue(source.resource.value.startsWith("https://${hosts[1]}/hls/42/video/live.m3u8?"))
+        val driver = assertIs<SegmentedDriver>(source.driver)
+        val unit = driver.readWindow(null).units.single()
+        assertEquals("https://${hosts[1]}/hls/42/video/init.mp4", unit.initialization?.value)
+        assertEquals("https://${hosts[1]}/hls/42/video/part.mp4?sig=a%2Fb", unit.resource.value)
+        assertContentEquals("data".encodeToByteArray(), driver.fetch(unit.initialization!!))
+        assertContentEquals("data".encodeToByteArray(), driver.fetch(unit.resource))
+        assertTrue(requests.contains("https://${hosts[0]}/hls/42/video/part.mp4?sig=a%2Fb"))
+        assertEquals(unit, driver.readWindow(null).units.single())
+        val stats = a.cdnSelector.snapshot()
+        assertEquals(1L, stats.single { it.kind == CdnSelector.Kind.MASTER && it.host == hosts[0] }.totalSuccesses)
+        assertEquals(2L, stats.single { it.kind == CdnSelector.Kind.PLAYLIST && it.host == hosts[1] }.totalSuccesses)
+        assertEquals(2L, stats.single { it.kind == CdnSelector.Kind.SEGMENT && it.host == hosts[0] }.totalSuccesses)
+        assertEquals(1L, stats.single { it.kind == CdnSelector.Kind.SEGMENT && it.host == hosts[1] }.totalErrors)
+        assertTrue(stats.all { it.inFlight == 0 })
+        driver.close()
+    }
+
+    @Test
+    fun `rooms share warm master routing and refresh can return to original variant host`() = runTest {
+        val hosts = XHamsterLiveHosts.DEFAULT_HLS_HOSTS
+        val masters = mutableListOf<String>()
+        var refreshing = false
+        val a = adapter { req ->
+            when {
+                req.url.encodedPath.endsWith("_auto.m3u8") -> {
+                    masters.add(req.url.host)
+                    when (req.url.host) {
+                        hosts[0] -> respond("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nhttps://origin.example/live.m3u8")
+                        hosts[1] -> respond("", HttpStatusCode.ServiceUnavailable)
+                        else -> respond("", HttpStatusCode.Forbidden)
+                    }
+                }
+                (req.url.host == "origin.example") == refreshing ->
+                    respond("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\npart.mp4")
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        suspend fun resolve(id: String): SegmentedDriver {
+            val request = SourceRequest(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, id), "720p")
+            val source = assertIs<SourceResult.Available>(a.media.resolve(request)).source
+            return assertIs<SegmentedDriver>(source.driver)
+        }
+        val first = resolve("42")
+        assertEquals(listOf(XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST, hosts[0]), masters)
+        masters.clear()
+        val second = resolve("43")
+        assertEquals(listOf(hosts[1], XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST, hosts[0]), masters)
+        assertEquals(0L, a.cdnSelector.snapshot().single {
+            it.kind == CdnSelector.Kind.MASTER && it.host == XHamsterLiveHosts.DEFAULT_HLS_MASTER_HOST
+        }.totalErrors)
+        first.readWindow(null)
+        refreshing = true
+        assertEquals("https://origin.example/part.mp4", first.readWindow(null).units.single().resource.value)
+        first.close()
+        second.close()
+    }
+
+    @Test
+    fun `cancelled segment request releases lease without charging a failure`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val provider = mockProvider {
+            started.complete(Unit)
+            awaitCancellation()
+        }
+        val channel = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val selector = CdnSelector("test")
+        val driver = XHamsterLiveSegmentedDriver(
+            variantUrl = "https://example.org/live.m3u8",
+            hlsHosts = listOf("example.org"),
+            decryptKey = key,
+            timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
+            httpClientProvider = provider,
+            cdnSelector = selector
+        )
+        val job = launch { driver.fetch(ResourceRef("https://example.org/part.mp4")) }
+        started.await()
+        assertEquals(1, selector.snapshot().single().inFlight)
+        job.cancelAndJoin()
+        val stat = selector.snapshot().single()
+        assertEquals(0, stat.inFlight)
+        assertEquals(0L, stat.totalErrors)
+        driver.close()
+    }
+
+    @Test
+    fun `segment retries distinguish mixed errors from missing units and stop on auth failure`() = runTest {
+        val hosts = XHamsterLiveHosts.DEFAULT_HLS_HOSTS
+        val attempts = mutableListOf<String>()
+        var otherStatus = HttpStatusCode.ServiceUnavailable
+        val provider = mockProvider { req ->
+            attempts.add(req.url.host)
+            val status = if (req.url.host == hosts[0]) HttpStatusCode.NotFound else otherStatus
+            respond("", status)
+        }
+        val channel = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val selector = CdnSelector("test")
+        val driver = XHamsterLiveSegmentedDriver(
+            variantUrl = "https://${hosts[0]}/live.m3u8",
+            hlsHosts = hosts + hosts,
+            decryptKey = key,
+            timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
+            httpClientProvider = provider,
+            cdnSelector = selector
+        )
+        val resource = ResourceRef("https://${hosts[0]}/part.mp4")
+        assertFailsWith<DriverError.Temporary> { driver.fetch(resource) }
+        assertEquals(hosts.sorted(), attempts.sorted())
+        attempts.clear()
+        otherStatus = HttpStatusCode.NotFound
+        assertFailsWith<DriverError.PermanentUnit> { driver.fetch(resource) }
+        assertEquals(hosts.sorted(), attempts.sorted())
+        attempts.clear()
+        otherStatus = HttpStatusCode.OK
+        assertFailsWith<DriverError.Temporary> { driver.fetch(resource) }
+        assertEquals(hosts.sorted(), attempts.sorted())
+        attempts.clear()
+        otherStatus = HttpStatusCode.Forbidden
+        assertFailsWith<DriverError.Expired> { driver.fetch(resource) }
+        assertEquals(hosts[1], attempts.last())
+        assertEquals(2L, selector.snapshot().sumOf { it.totalErrors })
+        assertTrue(selector.snapshot().all { it.inFlight == 0 })
+        driver.close()
     }
 
     @Test

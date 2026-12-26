@@ -102,11 +102,13 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 
 平台域名与流解密密钥存储。首次运行时如不存在则会创建默认文件。
 
+在 platform-framework 架构中，适配器从 `xhamsterlive.json` 或 `XHREC_XHLIVE_CONFIG` 指定的路径读取下列 HLS 配置。显式设置的 `hlsHosts` 会覆盖默认列表。
+
 ```json
 {
   "platformHosts": ["stripchat.com"],
   "webSocketHosts": ["websocket-v6.xhamsterlive.com"],
-  "hlsHosts": ["media-hls.doppiocdn.org"],
+  "hlsHosts": ["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"],
   "hlsMasterHost": "edge-hls.doppiocdn.org",
   "webHost": "xhamsterlive.com",
   "previewHost": "zh.xhamsterlive.com",
@@ -125,8 +127,8 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 |---------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `platformHosts`     | 平台 API 域名列表（仅主机名，不带 `https://`，有序，第一个为主域名）。请求失败时该域名进入冷却，自动切换到下一个可用域名。默认 `["stripchat.com"]` |
 | `webSocketHosts`    | WebSocket 域名列表（有序，同样支持失败自动切换）。默认 `["websocket-v6.xhamsterlive.com"]`                                                |
-| `hlsHosts`          | CDN 数据域名列表（媒体 playlist 与分片）。系统按 EWMA 记录每个域名的下载速度，优先选择最快域名，同时约 10% 的连接随机分配给其它域名以保持测速新鲜。默认 `["media-hls.doppiocdn.org"]` |
-| `hlsMasterHost`     | master playlist 域名，失败时依次尝试 `hlsHosts` 作为后备。默认 `edge-hls.doppiocdn.org`                                                    |
+| `hlsHosts` | 媒体 playlist 和分片的 CDN 域名。同一适配器下的房间共享延迟、分片每 MiB 耗时和在途请求数。默认 `["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"]` |
+| `hlsMasterHost` | master playlist 域名，与 `hlsHosts` 一起按 master 请求表现选路。默认 `edge-hls.doppiocdn.org` |
 | `webHost`           | WebUI 房间链接域名。默认 `xhamsterlive.com`                                                                                                |
 | `previewHost`       | WebUI 快照预览 API 域名。默认 `zh.xhamsterlive.com`                                                                                        |
 | `thumbHost`         | WebUI 缩略图域名。默认 `img.doppiocdn.org`                                                                                                 |

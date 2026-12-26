@@ -111,11 +111,13 @@ If the requested quality is unavailable, the closest match is selected automatic
 
 Platform domains and stream decryption key store. Created with defaults on first run if absent.
 
+The platform-framework adapter reads the HLS settings below from `xhamsterlive.json` or the path in `XHREC_XHLIVE_CONFIG`. An explicit `hlsHosts` list replaces the defaults.
+
 ```json
 {
   "platformHosts": ["stripchat.com"],
   "webSocketHosts": ["websocket-v6.xhamsterlive.com"],
-  "hlsHosts": ["media-hls.doppiocdn.org"],
+  "hlsHosts": ["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"],
   "hlsMasterHost": "edge-hls.doppiocdn.org",
   "webHost": "xhamsterlive.com",
   "previewHost": "zh.xhamsterlive.com",
@@ -134,8 +136,8 @@ Platform domains and stream decryption key store. Created with defaults on first
 |--------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `platformHosts`    | Ordered list of platform API hosts (host only, no `https://`). On request failure the host enters a cooldown and the next host takes over automatically. Default `["stripchat.com"]` |
 | `webSocketHosts`   | Ordered list of WebSocket hosts with the same failover behavior. Default `["websocket-v6.xhamsterlive.com"]`                                            |
-| `hlsHosts`         | Ordered list of CDN hosts used for media playlists and segments. Download speed is measured per host (EWMA) and the fastest host is preferred, while ~10% of connections are randomly routed to other hosts to keep measurements fresh. Default `["media-hls.doppiocdn.org"]` |
-| `hlsMasterHost`    | Host serving the master playlist; the remaining `hlsHosts` are tried as fallbacks. Default `edge-hls.doppiocdn.org`                                     |
+| `hlsHosts` | CDN hosts for media playlists and segments. Rooms on the same adapter share latency, transfer time per MiB, and in-flight request counts. Default `["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"]` |
+| `hlsMasterHost` | Master playlist host, ranked alongside `hlsHosts` using master request latency. Default `edge-hls.doppiocdn.org` |
 | `webHost`          | Host used by the WebUI for room links. Default `xhamsterlive.com`                                                                                       |
 | `previewHost`      | Host used by the WebUI for snapshot previews. Default `zh.xhamsterlive.com`                                                                             |
 | `thumbHost`        | Host used by the WebUI for thumbnail images. Default `img.doppiocdn.org`                                                                                |

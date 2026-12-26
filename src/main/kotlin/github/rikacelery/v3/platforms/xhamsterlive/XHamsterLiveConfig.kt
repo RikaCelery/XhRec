@@ -30,7 +30,7 @@ data class XHamsterLiveHosts(
         val DEFAULT_PLATFORM_HOSTS = listOf("xhamsterlive.com", "stripchat.com")
         val DEFAULT_WS_HOSTS = listOf("websocket-v6.xhamsterlive.com")
         const val DEFAULT_HLS_MASTER_HOST = "edge-hls.doppiocdn.org"
-        val DEFAULT_HLS_HOSTS = listOf("media-hls.doppiocdn.org")
+        val DEFAULT_HLS_HOSTS = listOf("media-hls.doppiocdn.org", "media-hls.doppiocdn.net")
         const val DEFAULT_THUMB_HOST = "img.doppiocdn.org"
 
         val DEFAULT = XHamsterLiveHosts()

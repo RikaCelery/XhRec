@@ -1,6 +1,8 @@
 package github.rikacelery.v3.platforms.xhamsterlive
 
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.utils.CdnSelector
+import github.rikacelery.v3.utils.CdnSelectorProvider
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HttpClientProvider
 import kotlinx.coroutines.CoroutineDispatcher
@@ -26,7 +28,7 @@ class XHamsterLiveAdapter(
         "https://$host/thumbs/$ts/$id"
     },
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) : PlatformAdapter {
+) : PlatformAdapter, CdnSelectorProvider {
     constructor() : this(XHamsterLiveConfig.fromEnvOrFile())
 
     override val id: PlatformId = XHAMSTERLIVE_PLATFORM_ID
@@ -131,11 +133,14 @@ class XHamsterLiveAdapter(
         }
     }
 
+    override val cdnSelector = CdnSelector("xhamsterlive")
+
     override val media: MediaSourceResolver = XHamsterLiveMediaSourceResolver(
         config = config,
         tokenLookup = { grant -> grant?.let(tokensByGrant::get) },
         httpClientProvider = httpClientProvider,
-        masterUrlBuilder = masterUrlBuilder
+        masterUrlBuilder = masterUrlBuilder,
+        cdnSelector = cdnSelector
     )
 
     override val previews: PreviewProvider = PreviewProvider { channel ->
