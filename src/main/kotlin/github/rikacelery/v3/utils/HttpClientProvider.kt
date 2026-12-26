@@ -5,6 +5,8 @@ import io.ktor.client.HttpClient
 interface HttpClientProvider {
     fun direct(key: String, http1: Boolean = false, expectSuccess: Boolean = true): HttpClient
     fun proxied(key: String, http1: Boolean = false, expectSuccess: Boolean = true): HttpClient
+    /** A client without automatic transport retry or redirect replay, for at-most-once paid calls. */
+    fun singleShot(key: String, expectSuccess: Boolean = false): HttpClient = direct(key, expectSuccess = expectSuccess)
 
     /**
      * A proxied client whose TLS ClientHello and HTTP/2 SETTINGS are the browser profile from
@@ -40,6 +42,8 @@ object DefaultHttpClientProvider : HttpClientProvider {
 
     override fun proxied(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient =
         ClientManager.getProxiedClient(key, http1, expectSuccess)
+    override fun singleShot(key: String, expectSuccess: Boolean): HttpClient =
+        ClientManager.newSingleShotClient(key, expectSuccess)
 
     override fun impersonated(key: String, expectSuccess: Boolean, cookieJarKey: String): HttpClient =
         ClientManager.getImpersonatedClient(key, expectSuccess, cookieJarKey)

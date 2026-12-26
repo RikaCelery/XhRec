@@ -3,6 +3,7 @@ package github.rikacelery.v3.components
 import github.rikacelery.v3.core.*
 import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
+import github.rikacelery.v3.payments.*
 import github.rikacelery.v3.platform.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
@@ -18,13 +19,15 @@ data class RoomSession(
     val quality: String,
     val precision: String? = null,
     val error: String? = null,
-    val accessKind: String? = null
+    val accessKind: String? = null,
+    val payment: PaymentView? = null
 )
 
 private data class Intent(val room: Room, val observation: BroadcastObservation?, val force: Boolean, val reactivate: Boolean, val reason: EndReason)
-private data class Ready(val id: Long, val attempt: Long, val source: MediaSource)
-private data class Failed(val id: Long, val attempt: Long, val reason: String, val retry: Boolean = false)
+private data class Ready(val id: Long, val attempt: Long, val source: MediaSource, val activation: PaymentActivation? = null)
+private data class Failed(val id: Long, val attempt: Long, val reason: String, val retry: Boolean = false, val armed: Boolean = false, val paymentRetry: Boolean = false)
 private data class Retry(val id: Long, val attempt: Long)
+private data class PaymentRetry(val id: Long, val attempt: Long)
 private data class Started(val session: SessionKey)
 private data class Finished(val session: SessionKey, val result: SessionResult)
 private data class Remove(val id: Long)
@@ -34,7 +37,8 @@ class SchedulerComponent(
     private val sessions: SessionComponent,
     private val tuning: RuntimeTuning,
     events: EventBus,
-    parent: CoroutineScope
+    parent: CoroutineScope,
+    private val payments: PaymentCoordinator? = null
 ) : Actor<Any>("SchedulerComponent", events, parent) {
     private val views = ConcurrentHashMap<Long, RoomSession>()
     private val entries = mutableMapOf<Long, Entry>()
@@ -65,6 +69,9 @@ class SchedulerComponent(
         var retry: Job? = null
         var removed = false
         var precision: String? = null
+        var activation: PaymentActivation? = null
+        var meter: Job? = null
+        @Volatile var paymentStopReason: String? = null
     }
 
     suspend fun update(room: Room, observation: BroadcastObservation?, force: Boolean = false,
@@ -88,7 +95,7 @@ class SchedulerComponent(
         val room = entry.room
         val status = entry.observation?.state ?: LiveState.UNKNOWN
         val displayedQuality = entry.effectiveQuality ?: room.settings.quality
-        views[room.id] = RoomSession(room.id, state, status, displayedQuality, entry.precision, error, entry.observation?.accessKind)
+        views[room.id] = RoomSession(room.id, state, status, displayedQuality, entry.precision, error, entry.observation?.accessKind, payments?.viewFor(room))
         RoomStateRegistry.update(room.id) {
             platform = room.channel.key.platform.value
             this.status = status.name
@@ -109,7 +116,15 @@ class SchedulerComponent(
     }
 
     private class DeferredPreparation(reason: String) : Exception(reason)
+    private class ArmedWait(reason: String, val retry: Boolean) : Exception(reason)
     private class AccessRejected(reason: String) : Exception(reason)
+    private data class Authorized(val grant: GrantRef?, val activation: PaymentActivation? = null)
+
+    private fun actionsFor(accessKind: String?, paidKind: String?): Set<PaidAction> = when (accessKind) {
+        "groupShow" -> setOf(if (paidKind == "perMinute") PaidAction.GROUP_MINUTE else PaidAction.TICKET)
+        null, "public" -> emptySet()
+        else -> setOf(PaidAction.SPY_MINUTE)
+    }
 
     private suspend fun prepare(entry: Entry) {
         entry.retry?.cancel()
@@ -126,11 +141,18 @@ class SchedulerComponent(
         val observationVersion = entry.observationVersion
         val job = prepScope.launch {
             var resolved: MediaSource? = null
+            var activation: PaymentActivation? = null
             try {
+                val adapter = registry.require(room.channel.key.platform)
+                val paidKind = if (observation?.accessKind == "groupShow") {
+                    try { adapter.paidShowKind(room.channel.key) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                } else null
+                val authorized = withTimeout(tuning.paymentFlowTimeout) {
+                    authorize(adapter, room, observation, settingsVersion, observationVersion, paidKind)
+                }
+                activation = authorized.activation
                 val source = withTimeout(tuning.playlistFetchTimeout) {
-                    val adapter = registry.require(room.channel.key.platform)
-                    val grant = authorize(adapter, room, observation, settingsVersion, observationVersion)
-                    val request = SourceRequest(room.channel.key, room.settings.quality, grant, observation, room.settings.sourceOptions)
+                    val request = SourceRequest(room.channel.key, room.settings.quality, authorized.grant, observation, room.settings.sourceOptions)
                     when (val result = adapter.media.resolve(request)) {
                         is SourceResult.Available -> {
                             resolved = result.source
@@ -139,12 +161,16 @@ class SchedulerComponent(
                         is SourceResult.Unavailable -> throw DeferredPreparation(result.reason)
                     }
                 }
-                tell(Ready(room.id, attempt, source))
+                tell(Ready(room.id, attempt, source, activation))
                 resolved = null
             } catch (e: Throwable) {
                 resolved?.let { release(it) }
                 if (e is CancellationException && !isActive) return@launch
                 if (e !is Exception) throw e
+                if (e is ArmedWait) {
+                    tell(Failed(room.id, attempt, e.message ?: "payment wait", armed = true, paymentRetry = e.retry))
+                    return@launch
+                }
                 val retry = e is DeferredPreparation || e is TimeoutCancellationException ||
                     e is java.io.IOException || e is DriverError.Temporary || e is DriverError.Expired
                 tell(Failed(room.id, attempt, e.message ?: e.javaClass.simpleName, retry))
@@ -154,23 +180,54 @@ class SchedulerComponent(
     }
 
     private suspend fun authorize(
-        adapter: PlatformAdapter, room: Room, observation: BroadcastObservation?, settingsVersion: Long, observationVersion: Long
-    ): GrantRef? {
+        adapter: PlatformAdapter, room: Room, observation: BroadcastObservation?, settingsVersion: Long, observationVersion: Long,
+        paidKind: String?
+    ): Authorized {
         val planner = adapter.access ?: run {
             require(room.settings.accounts.isEmpty() && room.settings.accessPolicy.isEmpty()) { "Access planner required" }
-            return null
+            return Authorized(null)
         }
         val episode = requireNotNull(observation?.episode) { "Access requires an episode" }
+        if (payments != null) {
+            val info = payments.observe(room, observation, paidKind)
+            if (info.open) {
+                payments.checkOutstanding(room, info, actionsFor(observation.accessKind, paidKind), adapter.grants)
+                payments.refreshBalances(room.settings.accounts, adapter.grants)
+            }
+        }
         val request = AccessRequest(room.channel.key, episode, room.settings.accounts,
-            observation.version ?: observationVersion, settingsVersion, room.settings.accessPolicy, observation.accessKind)
-        val grant = when (val decision = planner.plan(request)) {
-            is AccessDecision.Reuse -> decision.grant
-            AccessDecision.JoinFree -> requireNotNull(adapter.grants?.joinFree(request))
-            is AccessDecision.Wait -> throw DeferredPreparation(decision.reason)
+            observation.version ?: observationVersion, settingsVersion, room.settings.accessPolicy, observation.accessKind,
+            payments?.planningContext(room.settings.accounts, room, paidKind))
+        val authorized = when (val decision = planner.plan(request)) {
+            is AccessDecision.Reuse -> {
+                val paid = decision.paid
+                if (paid != null && payments != null) {
+                    when (val adopted = payments.adoptExistingPaid(room, paid, request.accounts, adapter.grants)) {
+                        is AdoptionOutcome.Accepted -> Authorized(decision.grant, adopted.activation)
+                        is AdoptionOutcome.Wait -> throw ArmedWait(adopted.reason, adopted.retry)
+                    }
+                } else Authorized(decision.grant)
+            }
+            AccessDecision.JoinFree -> when (val result = adapter.grants?.joinFree(request) ?: FreeJoinResult.Denied("unsupported")) {
+                is FreeJoinResult.Obtained -> Authorized(result.grant)
+                is FreeJoinResult.Waiting -> throw ArmedWait(result.reason, retry = true)
+                is FreeJoinResult.Denied -> throw ArmedWait(result.reason, retry = true)
+            }
+            is AccessDecision.Purchase -> {
+                val coordinator = payments ?: throw ArmedWait("payment_disabled: no payment coordinator", retry = false)
+                when (val outcome = coordinator.purchase(room, decision.quote, request.settingsVersion, request.observationVersion, request.accounts, adapter.grants)) {
+                    is PurchaseOutcome.Obtained -> Authorized(outcome.grant, outcome.activation)
+                    is PurchaseOutcome.Waiting -> throw ArmedWait(outcome.reason, outcome.retry)
+                    is PurchaseOutcome.Denied -> throw AccessRejected(outcome.reason)
+                }
+            }
+            is AccessDecision.Wait -> throw ArmedWait(decision.reason, decision.retry)
             is AccessDecision.Denied -> throw AccessRejected(decision.reason)
         }
-        require(grant.episode == episode && (grant.account == null || grant.account in request.accounts))
-        return grant
+        authorized.grant?.let { grant ->
+            require(grant.episode == episode && (grant.account == null || grant.account in request.accounts))
+        }
+        return authorized
     }
 
     override suspend fun handle(msg: Any) {
@@ -182,6 +239,7 @@ class SchedulerComponent(
                     entry.attempt = ++nextAttempt
                     entry.retry?.cancel()
                     entry.preparing?.cancel()
+                    entry.meter?.cancel()
                     if (entry.running == null) forget(entry.room.id)
                     else {
                         entry.control?.stop(EndReason.UserStop)
@@ -217,6 +275,7 @@ class SchedulerComponent(
                 if (changed || configChanged || msg.force || retryFailed) {
                     entry.consecutiveRefreshes = 0
                 }
+                if (!msg.room.armed) registry[entry.room.channel.key.platform]?.revokeRoom(entry.room.channel.key)
                 if (changed || !msg.room.armed || before.quality != after.quality) {
                     entry.checkpoint = null
                     entry.preserveCursor = false
@@ -224,6 +283,7 @@ class SchedulerComponent(
                 entry.retry?.cancel()
                 entry.preparing?.cancel()
                 entry.preparing = null
+                entry.meter?.cancel()
                 entry.attempt = ++nextAttempt
                 if (entry.running != null) {
                     if (entry.control?.stopped == null) entry.preserveCursor = !changed && msg.room.armed
@@ -269,6 +329,7 @@ class SchedulerComponent(
                 val control = SessionComponent.Control()
                 entry.control = control
                 entry.running = key
+                entry.activation = msg.activation
                 entry.activeQuality = room.settings.quality
                 entry.effectiveQuality = msg.source.quality?.takeIf(String::isNotBlank)
                 entry.precision = caps.cut.name
@@ -287,11 +348,20 @@ class SchedulerComponent(
                 val entry = entries[msg.id] ?: return
                 if (entry.attempt == msg.attempt) {
                     entry.preparing = null
-                    state(entry, SchedulerState.Failed, msg.reason)
-                    if (msg.retry) scheduleRetry(entry)
+                    if (msg.armed) {
+                        state(entry, SchedulerState.Armed, msg.reason)
+                        if (msg.paymentRetry) schedulePaymentRetry(entry)
+                    } else {
+                        state(entry, SchedulerState.Failed, msg.reason)
+                        if (msg.retry) scheduleRetry(entry)
+                    }
                 }
             }
             is Retry -> {
+                val entry = entries[msg.id] ?: return
+                if (entry.attempt == msg.attempt && entry.running == null && !entry.removed) prepare(entry)
+            }
+            is PaymentRetry -> {
                 val entry = entries[msg.id] ?: return
                 if (entry.attempt == msg.attempt && entry.running == null && !entry.removed) prepare(entry)
             }
@@ -300,17 +370,21 @@ class SchedulerComponent(
                 if (!entry.guard.accepts(msg.session)) return
                 if (entry.control?.stopped == null) state(entry, SchedulerState.Recording)
                 eventBus.publish(RecordingStarted(entry.room.id, entry.effectiveQuality ?: entry.room.settings.quality))
+                startMeter(entry, msg.session)
             }
             is Finished -> {
                 val id = msg.session.room.value
                 val entry = entries[id] ?: return
                 if (!entry.guard.accepts(msg.session)) return
                 entry.guard.invalidate(msg.session)
+                entry.meter?.cancel()
+                entry.meter = null
                 entry.running = null
                 entry.control = null
                 entry.precision = null
                 entry.activeQuality = null
                 entry.effectiveQuality = null
+                entry.activation = null
                 val result = msg.result
                 val restart = entry.restart
                 val preserve = entry.preserveCursor
@@ -319,12 +393,18 @@ class SchedulerComponent(
                 eventBus.publish(SessionExit(id, result.checkpoint, result.reason))
                 eventBus.publish(RecordingStopped(id))
                 entry.checkpoint = if (entry.room.armed && (!restart || preserve)) result.checkpoint else null
+                val paymentStop = entry.paymentStopReason
+                entry.paymentStopReason = null
                 if (!result.refreshSource || result.madeProgress) {
                     entry.consecutiveRefreshes = 0
                 }
                 when {
                     entry.removed -> forget(id)
                     result.reason == EndReason.WriterError -> state(entry, SchedulerState.Failed, result.failure)
+                    paymentStop != null -> {
+                        state(entry, SchedulerState.Armed, paymentStop)
+                        if (paymentStop == "daily_budget_spent") schedulePaymentRetry(entry)
+                    }
                     !eligible(entry) -> state(entry, if (entry.room.armed) SchedulerState.Armed else SchedulerState.Disabled)
                     restart || result.reason == EndReason.SizeLimit || result.reason == EndReason.TimeLimit -> prepare(entry)
                     result.refreshSource -> {
@@ -348,10 +428,12 @@ class SchedulerComponent(
             }
             is Remove -> {
                 val entry = entries[msg.id] ?: return
+                registry[entry.room.channel.key.platform]?.revokeRoom(entry.room.channel.key)
                 entry.removed = true
                 entry.attempt = ++nextAttempt
                 entry.retry?.cancel()
                 entry.preparing?.cancel()
+                entry.meter?.cancel()
                 if (entry.running == null) forget(msg.id)
                 else {
                     entry.control?.stop(EndReason.UserStop)
@@ -381,7 +463,44 @@ class SchedulerComponent(
         }
     }
 
+    private fun schedulePaymentRetry(entry: Entry) {
+        val retry = PaymentRetry(entry.room.id, entry.attempt)
+        entry.retry?.cancel()
+        entry.retry = prepScope.launch {
+            delay(tuning.paymentRetryInterval)
+            tell(retry)
+        }
+    }
+
+    private fun startMeter(entry: Entry, session: SessionKey) {
+        val activation = entry.activation ?: return
+        val coordinator = payments ?: return
+        if (activation.action == PaidAction.TICKET) return
+        entry.meter?.cancel()
+        entry.meter = sessionScope.launch {
+            while (isActive && entry.running == session && entry.control?.stopped == null) {
+                delay(tuning.spendMeterInterval)
+                if (entry.running != session || entry.control?.stopped != null) break
+                when (coordinator.chargeMeter(activation.operationId, activation.amount)) {
+                    "charged" -> Unit
+                    "daily_budget_spent" -> {
+                        entry.paymentStopReason = "daily_budget_spent"
+                        entry.control?.stop(EndReason.StatusChanged)
+                        break
+                    }
+                    "needs_review" -> {
+                        entry.paymentStopReason = "needs_review: payment ledger is fail-closed"
+                        entry.control?.stop(EndReason.StatusChanged)
+                        break
+                    }
+                    else -> break
+                }
+            }
+        }
+    }
+
     private fun forget(id: Long) {
+        entries[id]?.meter?.cancel()
         entries.remove(id)
         views.remove(id)
         RoomStateRegistry.remove(id)

@@ -37,5 +37,9 @@ data class RuntimeTuning(
     val downloaderAttemptTimeout: Duration = 25.seconds,
     val downloaderDeadline: Duration = 120.seconds,
     val downloaderStallTimeout: Duration = 5.seconds,
-    val downloaderRetryBackoff: Duration = 500.milliseconds
+    val downloaderRetryBackoff: Duration = 500.milliseconds,
+    val spendMeterInterval: Duration = 1.minutes,
+    val paymentRetryInterval: Duration = 5.minutes,
+    /** Budget for authorization/CSRF/one paid request/token polling, independent of playlistFetchTimeout. */
+    val paymentFlowTimeout: Duration = 180.seconds
 )

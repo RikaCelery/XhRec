@@ -52,6 +52,26 @@ object ClientManager {
         if (stream) ConnectionPool(4, 30, TimeUnit.SECONDS)
         else ConnectionPool(16, 5, TimeUnit.MINUTES)
 
+    /** No HttpRequestRetry, no redirect replay, no OkHttp connection retry. For paid writes only. */
+    fun newSingleShotClient(key: String, expectSuccess: Boolean): HttpClient {
+        logger.debug("create single-shot client key={} expectSuccess={}", key, expectSuccess)
+        return HttpClient(OkHttp) {
+            this.expectSuccess = expectSuccess
+            install(HttpTimeout) {
+                requestTimeoutMillis = 60_000
+                connectTimeoutMillis = 10_000
+                socketTimeoutMillis = 30_000
+            }
+            engine {
+                config {
+                    followRedirects(false)
+                    followSslRedirects(false)
+                    retryOnConnectionFailure(false)
+                }
+            }
+        }
+    }
+
     private fun clientDirect(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient {
         val stream = isStreamKey(key)
         // Created once and captured: Ktor derives a separate OkHttpClient per request-timeout

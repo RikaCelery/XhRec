@@ -233,18 +233,23 @@ class XHamsterLiveAdapterTest {
         assertIs<AccessDecision.JoinFree>(
             a.access.plan(AccessRequest(ch, ep, accounts, 3, 1, accessKind = "private"))
         )
-        val granted = assertNotNull(a.grants.joinFree(AccessRequest(ch, ep, accounts, 3, 1, accessKind = "private")))
-        assertEquals(account.ref(), granted.account)
+        val granted = assertIs<FreeJoinResult.Obtained>(
+            a.grants.joinFree(AccessRequest(ch, ep, accounts, 3, 1, accessKind = "private"))
+        )
+        assertEquals(account.ref(), granted.grant.account)
         assertEquals(1, spyCalls.get())
-        // no subscription -> Denied
-        val denied = assertIs<AccessDecision.Denied>(
+        // completed free attempt, verdict gone, no token -> stay in slow free wait, never auto-pay
+        val completedWait = assertIs<AccessDecision.Wait>(
             a.access.plan(AccessRequest(ch, ep, accounts, 4, 1, accessKind = "private"))
         )
-        assertTrue(denied.reason.contains("no-subscription"))
-        // group show without existing grant -> Denied
-        assertIs<AccessDecision.Denied>(
+        assertEquals("free_token_waiting", completedWait.reason)
+        assertTrue(completedWait.retry)
+        // group show without existing grant and with the ticket switch off -> Armed wait, no purchase
+        val groupWait = assertIs<AccessDecision.Wait>(
             a.access.plan(AccessRequest(ch, ep, accounts, 5, 1, accessKind = "groupShow"))
         )
+        assertTrue(groupWait.reason.startsWith("payment_disabled"))
+        assertFalse(groupWait.retry)
         a.close()
     }
 

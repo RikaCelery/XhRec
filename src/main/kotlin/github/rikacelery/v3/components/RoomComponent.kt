@@ -220,6 +220,18 @@ class RoomComponent(
             is ActivateRecordingCmd -> change(cmd.roomId, activate = true) { it.copy(armed = true) }
             is DeactivateCmd -> change(cmd.roomId) { it.copy(armed = false) }
             is SetRoomSettings -> change(cmd.roomId) { it.copy(settings = cmd.settings) }
+            is SetRoomRateCap -> {
+                require(cmd.value >= 0) { "Rate cap must be non-negative" }
+                val key = when (cmd.kind) {
+                    "ticket" -> "maxTicketRate"
+                    "group" -> "maxGroupRate"
+                    else -> throw IllegalArgumentException("kind must be ticket or group")
+                }
+                change(cmd.roomId) { room ->
+                    val flags = room.settings.accessPolicy + (key to JsonPrimitive(cmd.value))
+                    room.copy(settings = room.settings.copy(accessPolicy = JsonObject(flags)))
+                }
+            }
             is SetRoomPolicyFlag -> change(cmd.roomId) { room ->
                 val flags = room.settings.accessPolicy + (cmd.key to JsonPrimitive(cmd.enabled))
                 room.copy(settings = room.settings.copy(accessPolicy = JsonObject(flags)))

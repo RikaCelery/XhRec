@@ -107,7 +107,11 @@ class HttpServerComponent(
             routing {
                 dashboardRoutes(runtime)
                 roomControlRoutes(runtime, legacy = true)
-                route("/api/v2") { roomControlRoutes(runtime, legacy = false) }
+                paymentRoutes(runtime)
+                route("/api/v2") {
+                    roomControlRoutes(runtime, legacy = false)
+                    paymentRoutes(runtime)
+                }
                 toolsRoutes(runtime)
                 historyRoutes(runtime)
                 get("/favicon.ico") { call.respond(HttpStatusCode.NoContent) }
@@ -127,6 +131,16 @@ class HttpServerComponent(
                                     BusMonitor.CATEGORIES.filter { BusMonitor.wants(it) }.forEach { add(JsonPrimitive(it)) }
                                 })
                                 put("dropped", BusMonitor.dropped.get())
+                            })
+                            val ledger = runtime.payments.snapshot()
+                            put("payments", buildJsonObject {
+                                put("healthy", runtime.payments.healthy)
+                                put("spent24h", runtime.payments.spentSnapshot().spent24h)
+                                put("cap", ledger.dailyTokenCap)
+                                put("reserved", ledger.operations.sumOf { it.claimAmount })
+                                put("unsettled", ledger.operations.sumOf { it.unsettledAmount })
+                                put("operations", ledger.operations.size)
+                                put("needsReview", ledger.operations.count { it.state in setOf("unknown", "needs_review") })
                             })
                         })
                         return@get

@@ -28,7 +28,8 @@ class FrameworkRegressionTest {
     private fun pos(n: Int) = MediaPosition(timeline, n.toString())
     private val session = SessionKey(RoomId(1), 1)
     private val tuning = RuntimeTuning(playlistPollInterval = 10.milliseconds,
-        sessionStallTimeout = 30.milliseconds, downloaderRetryBackoff = 1.milliseconds)
+        sessionStallTimeout = 30.milliseconds, downloaderRetryBackoff = 1.milliseconds,
+        paymentRetryInterval = 15.seconds)
     private val config get() = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path)
     private val bus = EventBus()
     private val events = mutableListOf<Any>()

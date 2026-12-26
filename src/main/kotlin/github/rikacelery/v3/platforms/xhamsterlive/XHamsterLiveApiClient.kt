@@ -4,7 +4,9 @@ import github.rikacelery.v3.exceptions.DeletedException
 import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.exceptions.RenameException
 import github.rikacelery.v3.utils.*
+import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.*
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.request.*
 import io.ktor.client.statement.HttpResponse
@@ -14,6 +16,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 
@@ -21,6 +25,24 @@ private val RENAME_REGEX = Regex("Model has new name: newName=(.*)")
 private const val FREE_SPYING = "freeSpying"
 private const val BROWSER_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+sealed interface PaidCallOutcome {
+    data object Accepted : PaidCallOutcome
+    data class Rejected(val code: String) : PaidCallOutcome
+    data class Retryable(val code: String) : PaidCallOutcome
+    data class NotSent(val code: String) : PaidCallOutcome
+    data class Unknown(val code: String) : PaidCallOutcome
+}
+data class PreparedPaidCall(
+    val cookie: String,
+    val url: String,
+    val put: Boolean,
+    val body: String,
+)
+sealed interface PaidPreparation {
+    data class Ready(val call: PreparedPaidCall) : PaidPreparation
+    data class Failed(val code: String) : PaidPreparation
+}
 
 private fun JsonElement.primitiveText(name: String): String? =
     ((this as? JsonObject)?.get(name) as? JsonPrimitive)?.contentOrNull
@@ -49,6 +71,7 @@ class XHamsterLiveApiClient(
     private val apiKey = "${clientKeyPrefix}_api"
     private val thumbKey = "${clientKeyPrefix}_thumb"
     private val apiClient by lazy { httpClientProvider.proxied(apiKey, http1 = true, expectSuccess = false) }
+    private val paidClient: Lazy<HttpClient> = lazy { httpClientProvider.singleShot("${clientKeyPrefix}_paid", expectSuccess = false) }
     private val thumbClient by lazy { httpClientProvider.direct(thumbKey, expectSuccess = false) }
 
     private fun is4xx(e: Throwable): Boolean =
@@ -204,28 +227,98 @@ class XHamsterLiveApiClient(
         return if (active) FreeSpyVerdict.Granted else FreeSpyVerdict.BenefitInactive
     }
 
-    suspend fun requestSpyShow(modelId: String, account: XHamsterLiveAccount): Boolean {
-        val initial = fetchInitial(account.cookie)
-        val csrfToken = initial.PathSingle("initial.client.csrfToken").asString()
-        val csrfTimestamp = initial.PathSingle("initial.client.csrfTimestamp").asString()
-        val response = withHostFallback { host ->
-            withRetry(3) {
-                val res = apiClient.put(
-                    apiUrl(host, "api/front/show/models/$modelId/viewers/${account.userId}/spy?source=proposePrivate")
-                ) {
-                    header("Cookie", account.cookie)
-                    contentType(ContentType.Application.Json)
-                    setBody(buildJsonObject {
-                        put("csrfToken", csrfToken)
-                        put("csrfTimestamp", csrfTimestamp)
-                    }.toString())
-                }
-                if (res.status.value >= 500) throw IllegalStateException("HTTP ${res.status.value} from $host")
-                res
-            }
+    /** Reads the authenticated balance used for available-token checks; failures return null. */
+    suspend fun fetchAccountTokens(cookie: String): Long? {
+        if (cookie.isBlank()) return null
+        return try {
+            val raw = fetchInitial(cookie).PathSingleOrNull("initial.client.user.tokens") as? JsonPrimitive ?: return null
+            if (raw.isString || raw.booleanOrNull != null) return null
+            raw.longOrNull?.takeIf { it > 0 }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
-        return response.status.value in 200..299
     }
+
+    /**
+     * A paid platform call is sent at most once. It deliberately bypasses withRetry,
+     * HostFailover and redirect replay. CSRF is read from the payer's own initial payload
+     * before anything is sent; a failure there proves no paid request was issued.
+     */
+    private suspend fun preparePaidCall(
+        account: XHamsterLiveAccount,
+        path: String,
+        put: Boolean,
+    ): PaidPreparation {
+        val initial = try {
+            fetchInitial(account.cookie)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return PaidPreparation.Failed("csrf_unavailable")
+        }
+        val csrfToken = (initial.PathSingleOrNull("initial.client.csrfToken") as? JsonPrimitive)?.contentOrNull
+            ?.takeIf(String::isNotBlank) ?: return PaidPreparation.Failed("csrf_unavailable")
+        val csrfTimestamp = (initial.PathSingleOrNull("initial.client.csrfTimestamp") as? JsonPrimitive)?.contentOrNull
+            ?.takeIf(String::isNotBlank) ?: return PaidPreparation.Failed("csrf_unavailable")
+        val host = failover.currentHost() ?: hosts.platformHosts.firstOrNull()
+            ?: return PaidPreparation.Failed("no_platform_host")
+        val body = buildJsonObject {
+            put("csrfToken", csrfToken)
+            put("csrfTimestamp", csrfTimestamp)
+        }.toString()
+        return PaidPreparation.Ready(PreparedPaidCall(account.cookie, apiUrl(host, path), put, body))
+    }
+
+    suspend fun prepareGroupShow(modelId: String, account: XHamsterLiveAccount): PaidPreparation =
+        preparePaidCall(account, "api/front/show/models/$modelId/groupShows/${account.userId}", put = false)
+
+    suspend fun prepareSpyShow(modelId: String, account: XHamsterLiveAccount): PaidPreparation =
+        preparePaidCall(account, "api/front/show/models/$modelId/viewers/${account.userId}/spy?source=proposePrivate", put = true)
+
+    /** Exactly one wire call. No prepared request may exist without this being the only sender. */
+    suspend fun sendPrepared(call: PreparedPaidCall): PaidCallOutcome {
+        if (!currentCoroutineContext().isActive) return PaidCallOutcome.NotSent("cancelled_before_send")
+        val response: HttpResponse = try {
+            if (call.put) {
+                paidClient.value.put(call.url) {
+                    header("Cookie", call.cookie)
+                    contentType(ContentType.Application.Json)
+                    setBody(call.body)
+                }
+            } else {
+                paidClient.value.post(call.url) {
+                    header("Cookie", call.cookie)
+                    contentType(ContentType.Application.Json)
+                    setBody(call.body)
+                }
+            }
+        } catch (e: CancellationException) {
+            return PaidCallOutcome.Unknown("payment_unknown_cancelled")
+        } catch (_: Exception) {
+            return PaidCallOutcome.Unknown("payment_unknown_transport")
+        }
+        return when (val status = response.status.value) {
+            in 200..299 -> PaidCallOutcome.Accepted
+            401, 403 -> PaidCallOutcome.Rejected("credentials_invalid")
+            408, 429 -> PaidCallOutcome.Retryable("payment_transient_$status")
+            in 400..499 -> PaidCallOutcome.Rejected("payment_denied_$status")
+            else -> PaidCallOutcome.Unknown("payment_unknown_$status")
+        }
+    }
+
+    private suspend fun paidCall(account: XHamsterLiveAccount, path: String, put: Boolean): PaidCallOutcome =
+        when (val prepared = preparePaidCall(account, path, put)) {
+            is PaidPreparation.Failed -> PaidCallOutcome.NotSent(prepared.code)
+            is PaidPreparation.Ready -> sendPrepared(prepared.call)
+        }
+
+    suspend fun paidGroupShow(modelId: String, account: XHamsterLiveAccount): PaidCallOutcome =
+        paidCall(account, "api/front/show/models/$modelId/groupShows/${account.userId}", put = false)
+
+    suspend fun paidSpyShow(modelId: String, account: XHamsterLiveAccount): PaidCallOutcome =
+        paidCall(account, "api/front/show/models/$modelId/viewers/${account.userId}/spy?source=proposePrivate", put = true)
 
     suspend fun fetchThumbnail(snapshotTimestamp: Long, modelId: String): ByteArray? {
         val url = thumbUrlBuilder(hosts.thumbHost, snapshotTimestamp, modelId)
@@ -237,6 +330,7 @@ class XHamsterLiveApiClient(
     }
 
     fun close() {
+        if (paidClient.isInitialized()) paidClient.value.close()
         httpClientProvider.evict(apiKey)
         httpClientProvider.evict(thumbKey)
     }
