@@ -8,6 +8,7 @@ import github.rikacelery.v3.events.*
 import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.hooks.EventHook
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.platforms.hls.HlsEncryptionGuard
 import github.rikacelery.v3.platforms.hls.fmp4InitSegment
 import github.rikacelery.v3.platforms.xhamsterlive.MouflonDecrypter
 import github.rikacelery.v3.platforms.xhamsterlive.XHAMSTERLIVE_PLATFORM_ID
@@ -825,7 +826,7 @@ class ChaturbateAdapterTest {
     }
 
     @Test
-    fun `segmented driver rejects encrypted fMP4 init as a permanent error`() = runTest {
+    fun `segmented driver returns an fMP4 window without fetching its init or media`() = runTest {
         val init = fmp4InitSegment("encv", "mp4a")
         val requested = mutableListOf<String>()
         val provider = mockProvider { req ->
@@ -847,11 +848,40 @@ class ChaturbateAdapterTest {
             timeline = TimelineKey(EpisodeKey(channel, "live"), "720p"),
             httpClientProvider = provider
         )
-        val error = assertFailsWith<DriverError.PermanentUnit> { driver.readWindow(null) }
-        assertTrue(error.message!!.contains("DRM-protected stream"))
-        assertTrue(error.message!!.contains("encv"))
-        assertFalse(requested.any { it.endsWith("seg_1.m4s") }, "media must not be fetched after DRM detection")
+        val window = driver.readWindow(null)
+        assertEquals("init.mp4", window.units.single().initialization?.value?.substringAfterLast('/'))
+        assertTrue(requested.any { it.endsWith("/live/playlist_sfm4s.m3u8") })
+        assertFalse(requested.any { it.endsWith("/live/init.mp4") }, "readWindow must not fetch init segments")
+        assertFalse(requested.any { it.endsWith("seg_1.m4s") }, "readWindow must not fetch media segments")
         driver.close()
+    }
+
+    @Test
+    fun `media source resolver injects the pure fMP4 init validator`() = runTest {
+        val encrypted = fmp4InitSegment("encv", "mp4a")
+        val a = adapter { req ->
+            when {
+                req.url.encodedPath.endsWith("/get_edge_hls_url_ajax/") ->
+                    jsonResponse("""{"room_status":"public","url":"https://edge.example/live/playlist_sfm4s.m3u8","cmaf_edge":false}""")
+                req.url.encodedPath.endsWith("/live/playlist_sfm4s.m3u8") -> respond(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg_1.m4s\n",
+                    HttpStatusCode.OK
+                )
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ch = ChannelKey(CHATURBATE_PLATFORM_ID, "cb-init-validator")
+        val result = assertIs<SourceResult.Available>(a.media.resolve(SourceRequest(ch, "highest")))
+        val validator = assertNotNull(result.source.initializationValidator)
+        val reason = assertNotNull(validator.rejectionReason(encrypted))
+        assertTrue(reason.contains(HlsEncryptionGuard.DRM_MESSAGE))
+        assertTrue(reason.contains("encv"))
+        assertNotNull(validator.rejectionReason(fmp4InitSegment("avc1", "enca")))
+        assertNull(validator.rejectionReason(fmp4InitSegment("avc1", "mp4a")))
+        assertNull(validator.rejectionReason(ByteArray(0)))
+        assertNull(validator.rejectionReason("not an mp4".encodeToByteArray()))
+        (result.source.driver as SegmentedDriver).close()
+        a.close()
     }
 
     @Test
@@ -867,7 +897,7 @@ class ChaturbateAdapterTest {
                     HttpStatusCode.OK
                 )
                 path.endsWith("/live/playlist.m3u8") -> respond(
-                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:2.0,\nseg_2.ts\n",
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXT-X-KEY:METHOD=NONE,URI=\"https://none.example/key?token=TOP_SECRET\"\n#EXTINF:2.0,\nseg_2.ts\n",
                     HttpStatusCode.OK
                 )
                 path.endsWith("seg_2.ts") -> respond("S2", HttpStatusCode.OK)

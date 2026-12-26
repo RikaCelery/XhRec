@@ -110,6 +110,39 @@ class ChaturbateHlsTest {
     }
 
     @Test
+    fun `parseMaster and parseMedia reject mixed protected keys and missing methods while plaintext NONE passes`() {
+        val fairplay = "METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\""
+        val identityNone = "METHOD=NONE,URI=\"https://none.example/key?token=TOP_SECRET\""
+        val aes = "METHOD=AES-128,URI=\"https://key.example/k\""
+        val rejected = listOf(
+            "#EXTM3U\n#EXT-X-KEY:$fairplay\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\na.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-KEY:$fairplay\n#EXTINF:2,\na.m4s\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\nb.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-KEY:$aes\n#EXTINF:2,\na.ts\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\nb.ts" to "AES-128 encrypted HLS",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=FOO,URI=\"https://key.example/?token=TOP_SECRET\"\n#EXTINF:2,\na.ts" to "Unsupported HLS encryption",
+            "#EXTM3U\n#EXT-X-KEY:URI=\"https://key.example/?token=TOP_SECRET\"\n#EXTINF:2,\na.ts" to "Unsupported HLS encryption",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=\"\",KEYFORMAT=\"com.widevine.alpha\",URI=\"x\"\n#EXTINF:2,\na.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-SESSION-KEY:$fairplay\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8" to "DRM-protected stream"
+        )
+        for ((text, expected) in rejected) {
+            val masterError = assertFailsWith<DriverError.PermanentUnit> { ChaturbateHls.parseMaster(text) }
+            assertTrue(masterError.message!!.contains(expected), masterError.message)
+            assertFalse(masterError.message!!.contains("TOP_SECRET"))
+            val mediaError = assertFailsWith<DriverError.PermanentUnit> { ChaturbateHls.parseMedia(text) }
+            assertTrue(mediaError.message!!.contains(expected), mediaError.message)
+            assertFalse(mediaError.message!!.contains("TOP_SECRET"))
+        }
+
+        val plain = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\na.ts"
+        assertTrue(ChaturbateHls.parseMaster(plain).variants.isEmpty())
+        assertEquals(1, ChaturbateHls.parseMedia(plain).segments.size)
+
+        val clearedBeforeCoverage =
+            "#EXTM3U\n#EXT-X-KEY:$aes\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\na.ts"
+        assertTrue(ChaturbateHls.parseMaster(clearedBeforeCoverage).variants.isEmpty())
+        assertEquals(1, ChaturbateHls.parseMedia(clearedBeforeCoverage).segments.size)
+    }
+
+    @Test
     fun `cmafFallbackUrl transforms legacy live paths to live-c-fhls`() {
         val legacy = "https://edge-hls.doppiocdn.com/live-hls/amlst:alice/playlist.m3u8"
         assertEquals(

@@ -24,6 +24,13 @@ interface Positioning {
 }
 data class MediaUnit(val resource: ResourceRef, val position: MediaPosition? = null, val stableId: String? = null, val initialization: ResourceRef? = null)
 data class MediaWindow(val units: List<MediaUnit>, val ended: Boolean = false)
+/**
+ * Pure content check for an initialization segment returned by the downloader.
+ * A non-null reason must be safe for diagnostics; null accepts the bytes.
+ */
+fun interface InitializationValidator {
+    fun rejectionReason(data: ByteArray): String?
+}
 interface MediaDriver
 interface SegmentedDriver : MediaDriver {
     suspend fun close() {}
@@ -39,7 +46,7 @@ data class SourceCapabilities(
     val stablePositions: Boolean = false,
     val independentlyDecodable: Boolean = false,
 )
-data class MediaSource(val resource: ResourceRef, val driver: MediaDriver, val capabilities: SourceCapabilities, val timeline: TimelineKey? = null, val extension: String = "bin") {
+data class MediaSource(val resource: ResourceRef, val driver: MediaDriver, val capabilities: SourceCapabilities, val timeline: TimelineKey? = null, val extension: String = "bin", val initializationValidator: InitializationValidator? = null) {
     init { require(extension.matches(Regex("[a-zA-Z0-9]{1,12}"))) }
 }
 data class WriterCapabilities(val unitCut: Boolean = false, val independentFiles: Boolean = false, val rawArchive: Boolean = false)

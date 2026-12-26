@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.*
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 
+private const val INITIALIZATION_CACHE_CAPACITY = 16
+
 data class SessionResult(val reason: EndReason, val checkpoint: WriteCheckpoint?, val failure: String? = null,
     val retryable: Boolean = false, val refreshSource: Boolean = false, val madeProgress: Boolean = false
 )
@@ -184,34 +186,42 @@ class SessionComponent(
             }
             for (batch in fresh.chunked(batchSize)) {
                 if (control.stopped != null) break
-                // Admit the batch before launching any fetch. Commit only contiguous ready slots.
-                val firstSeq = index
-                val admitted = batch.map { output.accept() }
-                index += batch.size
-                coroutineScope {
-                    val results = Channel<Pair<Long, DownloadResult>>(batch.size)
-                    for ((i, unit) in batch.withIndex()) launch {
-                        val result = downloader.fetch(output.session, firstSeq + i, driver, unit.resource)
-                        results.send(admitted[i] to result)
-                    }
-                    var committed = 0
-                    repeat(batch.size) {
-                        val (seq, result) = results.receive()
-                        output.stage(seq, result)
-                        while (true) {
-                            val ready = output.nextReady() ?: break
-                            val unit = batch[committed++]
-                            when (ready) {
-                                is DownloadResult.Success -> {
-                                    output.prepareUnit(driver, unit.initialization)
-                                    output.write(ready.data, unit.position)
-                                    lastProgress = clock.markNow()
+                // Fetch and validate this batch's initializations through the Downloader
+                // before admitting or launching any media for it.
+                output.prefetchInitializations(driver, batch)
+                try {
+                    if (control.stopped != null) break
+                    // Admit the batch before launching any fetch. Commit only contiguous ready slots.
+                    val firstSeq = index
+                    val admitted = batch.map { output.accept() }
+                    index += batch.size
+                    coroutineScope {
+                        val results = Channel<Pair<Long, DownloadResult>>(batch.size)
+                        for ((i, unit) in batch.withIndex()) launch {
+                            val result = downloader.fetch(output.session, firstSeq + i, driver, unit.resource)
+                            results.send(admitted[i] to result)
+                        }
+                        var committed = 0
+                        repeat(batch.size) {
+                            val (seq, result) = results.receive()
+                            output.stage(seq, result)
+                            while (true) {
+                                val ready = output.nextReady() ?: break
+                                val unit = batch[committed++]
+                                when (ready) {
+                                    is DownloadResult.Success -> {
+                                        output.prepareUnit(unit.initialization)
+                                        output.write(ready.data, unit.position)
+                                        lastProgress = clock.markNow()
+                                    }
+                                    is DownloadResult.Failed -> output.gap(ready.reason)
+                                    is DownloadResult.CutPoint -> error("Invalid driver result")
                                 }
-                                is DownloadResult.Failed -> output.gap(ready.reason)
-                                is DownloadResult.CutPoint -> error("Invalid driver result")
                             }
                         }
                     }
+                } finally {
+                    output.clearPrefetchedInitializations()
                 }
             }
             if (window.ended || control.stopped != null) break
@@ -229,7 +239,10 @@ class SessionComponent(
         private var ordinal = 0L
         private var ledger: SegmentLedger? = null
         private var initialization: ResourceRef? = null
-        private var cachedInit: Pair<ResourceRef, ByteArray>? = null
+        private val initializationCache = LinkedHashMap<ResourceRef, ByteArray>(
+            INITIALIZATION_CACHE_CAPACITY, 0.75f, true
+        )
+        private var prefetchedInitializations: Map<ResourceRef, ByteArray> = emptyMap()
         private var initIndex = -1
         private var timer: Job? = null
         private var writerFailed = false
@@ -247,6 +260,51 @@ class SessionComponent(
         fun accept() = checkNotNull(ledger).accept()
         fun stage(sequence: Long, result: DownloadResult) = checkNotNull(ledger).stage(sequence, result)
         fun nextReady() = checkNotNull(ledger).nextReady()
+
+        /**
+         * Fetch/validate this batch's distinct init references, in order, through the
+         * Downloader (which owns permits, hooks, retries and the deadline). Accepted
+         * bytes enter the session-local LRU. Nothing is written to the writer here.
+         */
+        suspend fun prefetchInitializations(driver: SegmentedDriver, batch: List<MediaUnit>) {
+            prefetchedInitializations = emptyMap()
+            val ready = linkedMapOf<ResourceRef, ByteArray>()
+            for (init in batch.mapNotNull { it.initialization }.distinct()) {
+                val cached = initializationCache[init]
+                if (cached != null) {
+                    ready[init] = cached
+                    continue
+                }
+                val bytes = when (val result = downloader.fetch(session, initIndex--, driver, init)) {
+                    is DownloadResult.Success -> result.data
+                    // A transport failure, including a driver-level PermanentUnit
+                    // turned into Failed by the Downloader, stays retryable here.
+                    is DownloadResult.Failed -> throw DriverError.Temporary(result.reason)
+                    is DownloadResult.CutPoint -> error("Invalid initialization")
+                }
+                // Downloader has already applied onDownloadResult hooks to Success bytes.
+                // Only the validator can turn confirmed protected content into a
+                // permanent, non-retryable content rejection.
+                val refusal = source.initializationValidator?.rejectionReason(bytes)
+                if (refusal != null) throw DriverError.PermanentUnit(refusal)
+                cacheInitialization(init, bytes)
+                ready[init] = bytes
+            }
+            prefetchedInitializations = ready
+        }
+
+        fun clearPrefetchedInitializations() {
+            prefetchedInitializations = emptyMap()
+        }
+
+        private fun cacheInitialization(init: ResourceRef, bytes: ByteArray) {
+            initializationCache.remove(init)
+            initializationCache[init] = bytes
+            while (initializationCache.size > INITIALIZATION_CACHE_CAPACITY) {
+                val eldest = initializationCache.keys.firstOrNull() ?: break
+                initializationCache.remove(eldest)
+            }
+        }
 
         val sizeReached get() = checkNotNull(control.limits.value).sizeLimitBytes.let { it > 0 && bytes >= it }
 
@@ -291,7 +349,7 @@ class SessionComponent(
             initialization = null
         }
 
-        suspend fun prepareUnit(driver: SegmentedDriver, init: ResourceRef?) {
+        suspend fun prepareUnit(init: ResourceRef?) {
             val changed = index > 0 && init != initialization
             if (sizeReached || (timeBoundary && index > 0) || changed) {
                 val reason = when {
@@ -304,14 +362,11 @@ class SessionComponent(
                 open(next)
             }
             if (init != null && initialization == null) {
-                val data = cachedInit?.takeIf { it.first == init }?.second ?: when (
-                    val result = downloader.fetch(session, initIndex--, driver, init)
-                ) {
-                    is DownloadResult.Success -> result.data
-                    is DownloadResult.Failed -> throw DriverError.Temporary(result.reason)
-                    is DownloadResult.CutPoint -> error("Invalid initialization")
-                }
-                cachedInit = init to data
+                // Prefetch already fetched and validated these bytes. The batch map
+                // keeps an init that was evicted by an oversized same batch in flight;
+                // it is not reused by later batches.
+                val data = initializationCache[init] ?: prefetchedInitializations[init]
+                    ?: error("Missing initialization bytes")
                 write(data, null, true)
                 initialization = init
             }

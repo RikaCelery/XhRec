@@ -9,6 +9,7 @@ import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.exceptions.RenameException
 import github.rikacelery.v3.hooks.EventHook
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.platforms.hls.HlsEncryptionGuard
 import github.rikacelery.v3.platforms.hls.fmp4InitSegment
 import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.HttpClientProvider
@@ -540,7 +541,7 @@ class XHamsterLiveAdapterTest {
     }
 
     @Test
-    fun `segmented driver rejects encrypted fMP4 init before accepting media`() = runTest {
+    fun `segmented driver returns an fMP4 window without fetching its init or media`() = runTest {
         val init = fmp4InitSegment("avc1", "enca")
         val requested = mutableListOf<String>()
         val provider = mockProvider { req ->
@@ -565,10 +566,47 @@ class XHamsterLiveAdapterTest {
             httpClientProvider = provider,
             cdnSelector = CdnSelector("test")
         )
-        val error = assertFailsWith<DriverError.PermanentUnit> { driver.readWindow(null) }
-        assertTrue(error.message!!.contains("DRM-protected stream"))
-        assertTrue(error.message!!.contains("enca"))
-        assertFalse(requested.any { it.endsWith("/part.mp4") }, "media must not be fetched after DRM detection")
+        val window = driver.readWindow(null)
+        assertEquals("init.mp4", window.units.single().initialization?.value?.substringAfterLast('/'))
+        assertTrue(requested.any { it.endsWith("/live.m3u8") })
+        assertFalse(requested.any { it.endsWith("/init.mp4") }, "readWindow must not fetch init segments")
+        assertFalse(requested.any { it.endsWith("/part.mp4") }, "readWindow must not fetch media segments")
         driver.close()
+    }
+
+    @Test
+    fun `media source resolver injects the pure fMP4 init validator`() = runTest {
+        val encrypted = fmp4InitSegment("avc1", "enca")
+        val a = adapter { req ->
+            val path = req.url.encodedPath
+            when {
+                path.endsWith("/master/42_auto.m3u8") -> respond(
+                    """
+                    #EXTM3U
+                    #EXT-X-MOUFLON:PSCH:v2:${XHamsterLiveConfig.DEFAULT_PKEY}
+                    #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,FRAME-RATE=30.000
+                    https://cdn.example/hls/42/720p.m3u8
+                    """.trimIndent(),
+                    HttpStatusCode.OK
+                )
+                path.endsWith("/720p.m3u8") -> respond(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\n42_1_QdsH2dA1G46tXepO_1779960801.mp4\n",
+                    HttpStatusCode.OK
+                )
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val result = assertIs<SourceResult.Available>(a.media.resolve(SourceRequest(ch, "720p")))
+        val validator = assertNotNull(result.source.initializationValidator)
+        val reason = assertNotNull(validator.rejectionReason(encrypted))
+        assertTrue(reason.contains(HlsEncryptionGuard.DRM_MESSAGE))
+        assertTrue(reason.contains("enca"))
+        assertNotNull(validator.rejectionReason(fmp4InitSegment("encv", "mp4a")))
+        assertNull(validator.rejectionReason(fmp4InitSegment("avc1", "mp4a")))
+        assertNull(validator.rejectionReason(ByteArray(0)))
+        assertNull(validator.rejectionReason("not an mp4".encodeToByteArray()))
+        (result.source.driver as SegmentedDriver).close()
+        a.close()
     }
 }

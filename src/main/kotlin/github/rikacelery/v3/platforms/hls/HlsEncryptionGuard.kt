@@ -12,6 +12,7 @@ sealed interface HlsEncryption {
     data object None : HlsEncryption
     data class Aes128(val detail: String) : HlsEncryption
     data class Drm(val detail: String) : HlsEncryption
+    data class Unsupported(val detail: String) : HlsEncryption
 }
 
 /**
@@ -22,6 +23,7 @@ sealed interface HlsEncryption {
 object HlsEncryptionGuard {
     const val DRM_MESSAGE = "DRM-protected stream, cannot record"
     const val AES128_MESSAGE = "AES-128 encrypted HLS is not supported"
+    const val UNSUPPORTED_MESSAGE = "Unsupported HLS encryption"
 
     private val drmKeyFormats = listOf(
         "widevine",
@@ -31,31 +33,97 @@ object HlsEncryptionGuard {
         "fairplay"
     )
 
+    private enum class Protection { DRM, AES128, UNSUPPORTED }
+
+    private data class ClassifiedKey(
+        val group: String,
+        val protection: Protection?,
+        val detail: String,
+    )
+
+    private data class KeyEvidence(val protection: Protection, val detail: String)
+
     fun inspectPlaylist(text: String): HlsEncryption {
-        var found: HlsEncryption = HlsEncryption.None
+        // KEYFORMAT groups are independent: admitting an identity key must not clear a
+        // previously advertised FairPlay/Widevine key (or vice versa).
+        val active = mutableMapOf<String, KeyEvidence>()
+        val evidence = mutableListOf<KeyEvidence>()
         for (raw in text.lineSequence()) {
             val line = raw.trim()
-            if (!line.startsWith("#EXT-X-KEY:") && !line.startsWith("#EXT-X-SESSION-KEY:")) continue
-            val attributes = parseAttributes(line)
-            val method = attributes["METHOD"].orEmpty().trim().uppercase()
-            val keyFormat = attributes["KEYFORMAT"].orEmpty().trim().lowercase()
-            val uri = attributes["URI"].orEmpty().trim().lowercase()
-            val detail = buildString {
-                append("METHOD=").append(method)
-                if (keyFormat.isNotEmpty()) append(", KEYFORMAT=").append(keyFormat)
-            }
-            val drmSystem = drmKeyFormats.any(keyFormat::contains) || uri.startsWith("skd://")
-            found = when {
-                method == "NONE" || method.isEmpty() -> HlsEncryption.None
-                method.startsWith("SAMPLE-AES") ||
-                    method.contains("23001-7") ||
-                    method.contains("CENC") ||
-                    method.contains("CBCS") ||
-                    drmSystem -> HlsEncryption.Drm(detail)
-                else -> HlsEncryption.Aes128(detail)
+            when {
+                line.startsWith("#EXT-X-KEY:") -> {
+                    val key = classifyKey(line)
+                    if (key.protection == null) {
+                        // Only a literal METHOD=NONE clears its own group. It is a
+                        // plaintext declaration, not evidence that earlier protected
+                        // media became decryptable.
+                        active.remove(key.group)
+                    } else {
+                        active[key.group] = KeyEvidence(key.protection, key.detail)
+                    }
+                }
+                line.startsWith("#EXT-X-SESSION-KEY:") -> {
+                    val key = classifyKey(line)
+                    if (key.protection != null) {
+                        // SESSION-KEY is a declaration about the stream. It does not
+                        // modify the keys currently active for media or MAP objects.
+                        evidence.add(KeyEvidence(key.protection, key.detail))
+                    }
+                }
+                line.startsWith("#EXT-X-MAP:") || (line.isNotEmpty() && !line.startsWith("#")) -> {
+                    // A protected key is evidence once it covers a MAP or a media URI.
+                    // Once recorded, evidence is never cleared by later tags.
+                    for (key in active.values) {
+                        evidence.add(KeyEvidence(key.protection, key.detail))
+                    }
+                }
             }
         }
-        return found
+        val drm = evidence.filter { it.protection == Protection.DRM }.map { it.detail }.distinct()
+        if (drm.isNotEmpty()) return HlsEncryption.Drm(drm.joinToString("; "))
+        val aes128 = evidence.filter { it.protection == Protection.AES128 }.map { it.detail }.distinct()
+        if (aes128.isNotEmpty()) return HlsEncryption.Aes128(aes128.joinToString("; "))
+        val unsupported = evidence.filter { it.protection == Protection.UNSUPPORTED }.map { it.detail }.distinct()
+        if (unsupported.isNotEmpty()) return HlsEncryption.Unsupported(unsupported.joinToString("; "))
+        return HlsEncryption.None
+    }
+
+    private fun classifyKey(line: String): ClassifiedKey {
+        val attributes = parseAttributes(line)
+        val rawMethod = attributes["METHOD"]
+        val method = rawMethod.orEmpty().trim().uppercase()
+        val keyFormat = attributes["KEYFORMAT"].orEmpty().trim().lowercase()
+        val uri = attributes["URI"].orEmpty().trim().lowercase()
+        val methodDetail = when {
+            rawMethod == null -> "<missing>"
+            method.isEmpty() -> "<empty>"
+            else -> safeField(method)
+        }
+        val detail = buildString {
+            append("METHOD=").append(methodDetail)
+            if (keyFormat.isNotEmpty()) append(", KEYFORMAT=").append(safeField(keyFormat))
+        }
+        val group = keyFormat.ifEmpty { "identity" }
+        if (method == "NONE") return ClassifiedKey(group, null, detail)
+        val drmSystem = drmKeyFormats.any(keyFormat::contains) || uri.startsWith("skd://")
+        val protection = when {
+            method.startsWith("SAMPLE-AES") ||
+                method.contains("23001-7") ||
+                method.contains("CENC") ||
+                method.contains("CBCS") ||
+                drmSystem -> Protection.DRM
+            method == "AES-128" -> Protection.AES128
+            // Unknown or missing/empty METHOD is fail-closed. Only literal NONE is
+            // a plaintext declaration.
+            else -> Protection.UNSUPPORTED
+        }
+        return ClassifiedKey(group, protection, detail)
+    }
+
+    /** Detail fields never carry a URI query/fragment that could hold credentials. */
+    private fun safeField(value: String): String {
+        val cut = value.substringBefore('?').substringBefore('#')
+        return if (cut.length > 80) cut.take(80) + "…" else cut
     }
 
     /**
@@ -70,6 +138,9 @@ object HlsEncryptionGuard {
             )
             is HlsEncryption.Aes128 -> throw DriverError.PermanentUnit(
                 "$AES128_MESSAGE (${encryption.detail})"
+            )
+            is HlsEncryption.Unsupported -> throw DriverError.PermanentUnit(
+                "$UNSUPPORTED_MESSAGE (${encryption.detail})"
             )
         }
     }
@@ -88,7 +159,7 @@ object HlsEncryptionGuard {
             val stbl = child(init, minf, "stbl") ?: continue
             val stsd = child(init, stbl, "stsd") ?: continue
             // stsd is a FullBox: 4 bytes version/flags, then a 4-byte entry count.
-            if (stsd.start + 8 > stsd.end) continue
+            if (stsd.end - stsd.start < 8) continue
             val entries = childBoxes(init, stsd.start + 8, stsd.end)
             val protectedEntry = entries.firstOrNull { it.type == "encv" || it.type == "enca" }
             if (protectedEntry != null) {
@@ -98,9 +169,20 @@ object HlsEncryptionGuard {
         return null
     }
 
+    /**
+     * Pure content check for a downloaded fMP4 init segment. A non-null result is a
+     * safe diagnostic message and means the bytes contain a protected sample entry.
+     * Malformed, truncated, empty or non-fMP4 data is not evidence and returns null.
+     * This function performs no I/O and never throws for malformed input.
+     */
+    fun initRejectionReason(init: ByteArray): String? {
+        val reason = encryptedInitReason(init) ?: return null
+        return "$DRM_MESSAGE ($reason)"
+    }
+
     fun rejectIfEncryptedInitSegment(init: ByteArray) {
-        val reason = encryptedInitReason(init) ?: return
-        throw DriverError.PermanentUnit("$DRM_MESSAGE ($reason)")
+        val reason = initRejectionReason(init) ?: return
+        throw DriverError.PermanentUnit(reason)
     }
 
     private data class Box(val type: String, val start: Int, val end: Int)
@@ -112,12 +194,12 @@ object HlsEncryptionGuard {
         if (start < 0 || end > data.size || start >= end) return emptyList()
         val result = mutableListOf<Box>()
         var position = start
-        while (position + 8 <= end) {
+        while (end - position >= 8) {
             val shortSize = readUInt32(data, position)
             var headerSize = 8
             var size = shortSize
             if (shortSize == 1L) {
-                if (position + 16 > end) break
+                if (end - position < 16) break
                 size = readUInt64Positive(data, position + 8)
                 headerSize = 16
             } else if (shortSize == 0L) {

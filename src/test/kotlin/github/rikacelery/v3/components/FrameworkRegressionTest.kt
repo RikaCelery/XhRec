@@ -152,6 +152,7 @@ class FrameworkRegressionTest {
     @Test fun `init uses hooks retries and metrics once then reuses bytes at size cuts`() = runTest {
         var attempts = 0
         val hooked = mutableListOf<String>()
+        var filtered = 0
         val driver = object : Driver() {
             override suspend fun readWindow(after: MediaPosition?) =
                 MediaWindow((1..3).map { unit(it, "I") }, true)
@@ -162,11 +163,13 @@ class FrameworkRegressionTest {
         }
         val hook = object : DownloaderHook {
             override suspend fun beforeDownload(url: String) = url.also { hooked.add(url) }
-            override suspend fun onDownloadResult(roomId: Long, result: DownloadResult) = result
+            override suspend fun onDownloadResult(roomId: Long, result: DownloadResult) = result.also { filtered++ }
         }
+        assertNull(source(driver).initializationValidator)
         assertNull(record(driver, RoomSettings(sizeLimitBytes = 2), download = hook).failure)
         assertEquals(2, attempts)
         assertEquals(1, hooked.count { it == "I" })
+        assertEquals(4, filtered)
         assertEquals(4, events.filterIsInstance<SegmentDownloaded>().size)
         assertEquals(listOf("I1", "I2", "I3"), contents())
     }

@@ -91,6 +91,41 @@ class XHamsterLiveM3u8Test {
     }
 
     @Test
+    fun `parseMaster and parseMedia reject mixed protected keys and missing methods while plaintext NONE passes`() {
+        val fairplay = "METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\""
+        val identityNone = "METHOD=NONE,URI=\"https://none.example/key?token=TOP_SECRET\""
+        val aes = "METHOD=AES-128,URI=\"https://key.example/k\""
+        val map = "#EXT-X-MAP:URI=\"init.mp4\""
+        val rejected = listOf(
+            "#EXTM3U\n#EXT-X-KEY:$fairplay\n#EXT-X-KEY:$identityNone\n$map\n#EXTINF:2,\na.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-KEY:$fairplay\n$map\n#EXTINF:2,\na.m4s\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\nb.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-KEY:$aes\n$map\n#EXTINF:2,\na.m4s\n#EXT-X-KEY:$identityNone\n#EXTINF:2,\nb.m4s" to "AES-128 encrypted HLS",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=FOO,URI=\"https://key.example/?token=TOP_SECRET\"\n$map\n#EXTINF:2,\na.m4s" to "Unsupported HLS encryption",
+            "#EXTM3U\n#EXT-X-KEY:URI=\"https://key.example/?token=TOP_SECRET\"\n$map\n#EXTINF:2,\na.m4s" to "Unsupported HLS encryption",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=\"\",KEYFORMAT=\"com.widevine.alpha\",URI=\"x\"\n$map\n#EXTINF:2,\na.m4s" to "DRM-protected stream",
+            "#EXTM3U\n#EXT-X-SESSION-KEY:$fairplay\n$map\n#EXTINF:2,\na.m4s" to "DRM-protected stream"
+        )
+        for ((text, expected) in rejected) {
+            val masterError = assertFailsWith<DriverError.PermanentUnit> { XHamsterLiveM3u8.parseMaster(text) }
+            assertTrue(masterError.message!!.contains(expected), masterError.message)
+            assertFalse(masterError.message!!.contains("TOP_SECRET"))
+            val mediaError = assertFailsWith<DriverError.PermanentUnit> { XHamsterLiveM3u8.parseMedia(text, key) }
+            assertTrue(mediaError.message!!.contains(expected), mediaError.message)
+            assertFalse(mediaError.message!!.contains("TOP_SECRET"))
+        }
+
+        val plain = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n$map\n#EXTINF:2,\na.m4s"
+        assertTrue(XHamsterLiveM3u8.parseMaster(plain).variants.isEmpty())
+        val plainParsed = XHamsterLiveM3u8.parseMedia(plain, key)
+        assertEquals("init.mp4", plainParsed.initUrl)
+        assertEquals(1, plainParsed.segments.size)
+
+        val clearedBeforeCoverage = "#EXTM3U\n#EXT-X-KEY:$aes\n#EXT-X-KEY:$identityNone\n$map\n#EXTINF:2,\na.m4s"
+        assertTrue(XHamsterLiveM3u8.parseMaster(clearedBeforeCoverage).variants.isEmpty())
+        assertEquals(1, XHamsterLiveM3u8.parseMedia(clearedBeforeCoverage, key).segments.size)
+    }
+
+    @Test
     fun `positioning compares numeric ids and aligns successor gap and unknown`() {
         val channel = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
         val t1 = TimelineKey(EpisodeKey(channel, "public-1"), "720p")

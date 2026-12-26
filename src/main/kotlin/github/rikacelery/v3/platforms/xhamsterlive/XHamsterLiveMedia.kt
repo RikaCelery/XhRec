@@ -17,7 +17,6 @@ import io.ktor.http.buildUrl
 import io.ktor.http.encodedPath
 import io.ktor.http.takeFrom
 import kotlinx.coroutines.CancellationException
-import java.util.concurrent.ConcurrentHashMap
 
 object XHamsterLivePositioning : Positioning {
     override fun compare(a: MediaPosition, b: MediaPosition): PositionOrder {
@@ -62,42 +61,22 @@ class XHamsterLiveSegmentedDriver(
     private val segmentClient by lazy { httpClientProvider.proxied(segmentKey, expectSuccess = false) }
     private val hosts = hlsHosts.toList()
     private var prefetched: MediaWindow? = initialWindow
-    private val verifiedInits = ConcurrentHashMap<String, ByteArray>()
 
     override val positioning: Positioning? = if (stablePositions) XHamsterLivePositioning else null
 
     override suspend fun readWindow(after: MediaPosition?): MediaWindow {
         prefetched?.let { window ->
             prefetched = null
-            verifyInits(window)
             return window
         }
         val (url, bytes) = cdnSelector.fetchMedia(playlistClient, Kind.PLAYLIST, variantUrl, hosts)
         val parsed = XHamsterLiveM3u8.parseMedia(bytes.decodeToString(), decryptKey, url)
         val window = toMediaWindow(parsed, timeline, stablePositions)
-        verifyInits(window)
         return window
     }
 
     override suspend fun fetch(resource: ResourceRef): ByteArray {
-        verifiedInits[resource.value]?.let { return it }
         return cdnSelector.fetchMedia(segmentClient, Kind.SEGMENT, resource.value, hosts).second
-    }
-
-    /**
-     * Download and inspect each new fMP4 init segment here rather than in
-     * fetch(): DownloaderComponent turns a failed fetch into a gap/Temporary
-     * error, while readWindow's PermanentUnit propagates as non-retryable.
-     */
-    private suspend fun verifyInits(window: MediaWindow) {
-        val seen = mutableSetOf<String>()
-        for (unit in window.units) {
-            val url = unit.initialization?.value ?: continue
-            if (!seen.add(url) || verifiedInits.containsKey(url)) continue
-            val bytes = fetch(ResourceRef(url))
-            HlsEncryptionGuard.rejectIfEncryptedInitSegment(bytes)
-            verifiedInits[url] = bytes
-        }
     }
 
     override suspend fun close() {
@@ -309,7 +288,10 @@ class XHamsterLiveMediaSourceResolver(
                     independentlyDecodable = true
                 ),
                 timeline = timeline,
-                extension = "mp4"
+                extension = "mp4",
+                initializationValidator = InitializationValidator {
+                    HlsEncryptionGuard.initRejectionReason(it)
+                }
             )
         )
     }
