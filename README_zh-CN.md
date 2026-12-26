@@ -141,6 +141,17 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 所有域名也可以在运行时通过 WebUI（工具栏网络图标）或 `GET /config/hosts` / `POST /config/hosts` 管理，
 修改会持久化到 `xhrec.json` 并即时生效（WebSocket 自动重连，CDN 优选立即切换）。
 
+### ManyVids RTC 适配器
+
+`platform-framework` 注册了 `manyvids` 平台。它实现 Agora 网关/ORTC 信令，直接使用浏览器原生
+WebRTC（不使用 Agora SDK）接收公开房间的 VP8/Opus 轨道，并以连续 WebM 写入磁盘。
+运行时需要 Node.js ≥ 22、Chrome/Chromium，以及仓库内的
+[`tools/manyvids-rtc/`](tools/manyvids-rtc/README.md) helper；配置从 `manyvids.json` 或
+`XHREC_MANYVIDS_CONFIG` 读取。连续 RTC 源要求房间通过 `POST /settings?id=<id>` 允许
+`allowedCuts=["RECONNECT"]` 与 `allowedOutputs=["RAW_ARCHIVE"]`（默认的 HLS 要求不会接受连续源）。
+目前仅支持公开访客房间，不处理私有/付费入场。完整协议、配置、命令和限制见
+[`tools/manyvids-rtc/README.md`](tools/manyvids-rtc/README.md)。
+
 ### users.txt
 
 

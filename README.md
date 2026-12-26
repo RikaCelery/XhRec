@@ -151,6 +151,19 @@ All domains can also be managed at runtime from the WebUI (network icon in the t
 `GET /config/hosts` / `POST /config/hosts`; changes are persisted to `xhrec.json` and applied live
 (WebSocket reconnects, CDN selection switches immediately).
 
+### ManyVids RTC adapter
+
+The `platform-framework` registry includes the `manyvids` platform. Its adapter implements Agora
+gateway/ORTC signaling itself and uses native browser WebRTC (no Agora SDK) to receive public-room
+VP8/Opus tracks as a continuous WebM stream. The runtime requirements are Node.js ≥ 22,
+Chrome/Chromium and the repository helper under [`tools/manyvids-rtc/`](tools/manyvids-rtc/README.md);
+configuration lives in `manyvids.json` or `XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require
+the room to allow `allowedCuts=["RECONNECT"]` and `allowedOutputs=["RAW_ARCHIVE"]` via
+`POST /settings?id=<id>`; the default HLS-oriented requirements reject continuous sources. Only
+public guest rooms are supported (no private/paid access). See
+[`tools/manyvids-rtc/README.md`](tools/manyvids-rtc/README.md) for the protocol, configuration,
+commands and limitations.
+
 ### users.txt
 
 
