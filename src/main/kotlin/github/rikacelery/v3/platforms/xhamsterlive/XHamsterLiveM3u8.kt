@@ -6,10 +6,18 @@ import java.util.Base64
 import kotlin.math.abs
 
 object MouflonDecrypter {
+    private fun decodeBase64Lenient(value: String): ByteArray {
+        // The live service started emitting reversed tokens without trailing '=' padding
+        // (e.g. 22 chars instead of 24). Java's basic decoder rejects those outright.
+        val normalized = value.replace('-', '+').replace('_', '/')
+        val padding = (4 - normalized.length % 4) % 4
+        return Base64.getDecoder().decode(normalized + "=".repeat(padding))
+    }
+
     fun decode(encryptedB64: String, keyB64: String): String {
         val keyBytes = Base64.getDecoder().decode(keyB64)
         require(keyBytes.isNotEmpty()) { "decrypt key must not be empty" }
-        val encrypted = Base64.getDecoder().decode(encryptedB64)
+        val encrypted = decodeBase64Lenient(encryptedB64)
         val decrypted = ByteArray(encrypted.size)
         for (i in encrypted.indices) {
             decrypted[i] = (encrypted[i].toInt() xor (keyBytes[i % keyBytes.size].toInt() and 0xFF)).toByte()
