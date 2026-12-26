@@ -45,6 +45,19 @@ enum class FreeSpyVerdict(val wire: String) {
     val granted: Boolean get() = this == Granted
 }
 
+enum class PaidShowKind(val wire: String) {
+    TICKET("ticket"),
+    PER_MINUTE("perMinute");
+
+    companion object {
+        fun fromWire(value: String?): PaidShowKind? = when (value?.trim()?.lowercase()) {
+            "ticket" -> TICKET
+            "perminute", "group" -> PER_MINUTE
+            else -> null
+        }
+    }
+}
+
 /** Tracks live episode boundaries per channel across polling and push updates. */
 class EpisodeTracker {
     private data class Slot(

@@ -59,6 +59,7 @@ fun Route.dashboardRoutes(runtime: RecorderRuntime) {
             })
             put("sessions", json.encodeToJsonElement(sessions))
             put("statuses", statuses)
+            put("spend", spendJson(runtime))
             put("listv2", buildJsonArray {
                 for (room in rooms) {
                     val session = byId[room.id]
@@ -115,6 +116,9 @@ private fun JsonObjectBuilder.putLegacyRoom(room: Room, session: RoomSession?) {
     put("recordGroup", policy["recordGroup"] ?: JsonPrimitive(false))
     put("autoPayTicket", policy["autoPayTicket"] ?: JsonPrimitive(false))
     put("autoPaySpy", policy["autoPaySpy"] ?: JsonPrimitive(false))
+    put("autoPayGroup", policy["autoPayGroup"] ?: JsonPrimitive(false))
+    put("maxTicketRate", policy["maxTicketRate"] ?: JsonPrimitive(0))
+    put("maxGroupRate", policy["maxGroupRate"] ?: JsonPrimitive(0))
 }
 
 private suspend fun RecorderRuntime.transferStatus(rooms: List<Room>): JsonObject {

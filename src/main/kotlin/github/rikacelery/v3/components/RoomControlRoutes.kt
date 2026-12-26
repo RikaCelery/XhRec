@@ -9,6 +9,7 @@ import github.rikacelery.v3.data.SizeStrSerializer
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.PlatformId
 import github.rikacelery.v3.platforms.xhamsterlive.XHAMSTERLIVE_PLATFORM_ID
+import github.rikacelery.v3.payments.PaymentLedger
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.request.*
@@ -64,6 +65,9 @@ internal fun Route.roomControlRoutes(runtime: RecorderRuntime, legacy: Boolean) 
                 accessPolicy = buildJsonObject {
                     query.flag("autopayTicket")?.let { put("autoPayTicket", it) }
                     query.flag("autoPaySpy")?.let { put("autoPaySpy", it) }
+                    query.flag("autoPayGroup")?.let { put("autoPayGroup", it) }
+                    query["maxTicketRate"]?.let { put("maxTicketRate", PaymentLedger.parseNonNegativeLong(it.trim())) }
+                    query["maxGroupRate"]?.let { put("maxGroupRate", PaymentLedger.parseNonNegativeLong(it.trim())) }
                 },
                 sourceOptions = buildJsonObject {
                     query["pkey"]?.takeIf(String::isNotBlank)?.let { put("pkey", it) }
@@ -93,6 +97,7 @@ internal fun Route.roomControlRoutes(runtime: RecorderRuntime, legacy: Boolean) 
             "group" -> "recordGroup"
             "ticket" -> "autoPayTicket"
             "paidspy" -> "autoPaySpy"
+            "autogroup" -> "autoPayGroup"
             else -> throw IllegalArgumentException("Unknown recording filter")
         }
         val enabled = requireNotNull(request.queryParameters.flag("v")) { "Missing v" }

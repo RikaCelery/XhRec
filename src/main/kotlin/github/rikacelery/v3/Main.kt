@@ -8,6 +8,7 @@ import github.rikacelery.v3.events.*
 import github.rikacelery.v3.ml.PredictionEngine
 import github.rikacelery.v3.platform.*
 import github.rikacelery.v3.postprocessors.MoveProcessor
+import github.rikacelery.v3.payments.*
 import github.rikacelery.v3.utils.CdnSelectorProvider
 import github.rikacelery.v3.utils.PredictionStore
 import github.rikacelery.v3.utils.getOptionOrEnv
@@ -25,9 +26,14 @@ class RecorderRuntime(
     config: SystemConfig,
     private val scope: CoroutineScope,
     tuning: RuntimeTuning = RuntimeTuning(),
-    minOutputBytes: Long = 1024
+    minOutputBytes: Long = 1024,
+    dailyTokenCapOverride: Long? = null,
+    paymentsOverride: PaymentCoordinator? = null
 ) {
     val bus = EventBus()
+    val payments: PaymentCoordinator = paymentsOverride ?: PaymentCoordinator(
+        PaymentLedger(File(config.configPath).absoluteFile.resolveSibling("payments.json"), dailyTokenCapOverride), bus
+    )
     val requests = RequestBus(bus, scope)
     val preview = PreviewComponent(registry, config.tmpDir)
     private val modelDir = File(config.configPath).absoluteFile.parentFile
@@ -39,7 +45,7 @@ class RecorderRuntime(
     private val readyFiles = Channel<FileReady>(Channel.UNLIMITED)
     private val downloader = DownloaderComponent(bus, tuning)
     private val sessions = SessionComponent(data, downloader, bus, tuning)
-    val scheduler = SchedulerComponent(registry, sessions, tuning, bus, scope)
+    val scheduler = SchedulerComponent(registry, sessions, tuning, bus, scope, payments)
     private val cdnSelectors = registry.ids.mapNotNull { (registry[it] as? CdnSelectorProvider)?.cdnSelector }
     private val predictions = PredictionStore(
         File(config.configPath).resolveSibling("xhrec-predictions.json").path,
@@ -118,7 +124,10 @@ fun main(vararg args: String) = runBlocking {
         .addOption("p", "port", true, "HTTP port")
         .addOption("s", "tls", true, "TLS enabled")
         .addOption("post", true, "postprocessor.json path")
+        .addOption("dailyTokens", true, "global rolling 24h token budget (0 = unlimited)")
     val cli = DefaultParser().parse(options, args.toList().toTypedArray())
+    val dailyTokenCap = cli.getOptionValue("dailyTokens")?.let(PaymentLedger::parseNonNegativeLong)
+        ?: System.getenv("XHREC_DAILYTOKENS")?.let(PaymentLedger::parseNonNegativeLong)
     val config = SystemConfig(
         outputDir = File(cli.getOptionOrEnv("output", "out")),
         tmpDir = File(cli.getOptionOrEnv("tmp", "tmp")),
@@ -129,7 +138,7 @@ fun main(vararg args: String) = runBlocking {
     )
     val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     val registry = PlatformRegistry(ServiceLoader.load(PlatformAdapter::class.java))
-    val runtime = RecorderRuntime(registry, config, scope)
+    val runtime = RecorderRuntime(registry, config, scope, dailyTokenCapOverride = dailyTokenCap)
     val processors = Bootstrap().processors(File(cli.getOptionOrEnv("post", "postprocessor.json")))
     runtime.processors.setProcessors(processors.ifEmpty { listOf(MoveProcessor(config.outputDir.path, "yyyy-MM-dd-HHmmss")) })
     runtime.start()

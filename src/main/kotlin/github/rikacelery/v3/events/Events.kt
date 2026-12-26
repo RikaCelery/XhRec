@@ -119,5 +119,31 @@ object StopEvent {
 
 enum class EndReason { SizeLimit, TimeLimit, StreamEnd, UserStop, NewInit, StatusChanged, WriterError }
 
+/** Safe payment audit event. Never carries cookies, CSRF values, tokens, URLs or raw responses. */
+data class PaymentStateChanged(
+    val roomId: Long,
+    val platform: String,
+    val episodeRef: String,
+    val occurrence: String?,
+    val action: github.rikacelery.v3.platform.PaidAction?,
+    val accountId: String?,
+    val amount: Long,
+    val unit: github.rikacelery.v3.platform.BillingUnit?,
+    val state: String,
+    val reasonCode: String?,
+    val operationId: String,
+)
+data class PaymentReconciled(
+    val roomId: Long,
+    val platform: String,
+    val episodeRef: String,
+    val action: github.rikacelery.v3.platform.PaidAction?,
+    val accountId: String?,
+    val operationId: String,
+    val remainingUnsettled: Long,
+    val operator: String,
+    val reason: String,
+)
+
 interface Request
 interface Response

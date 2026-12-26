@@ -317,6 +317,10 @@
                         :class="maskEnabled ? 'bg-amber-100 text-amber-700 hover:bg-amber-600 hover:text-white' : 'bg-slate-100 text-slate-400 hover:bg-slate-200 hover:text-slate-600'">
                         <i class="fa-solid" :class="maskEnabled ? 'fa-eye-slash' : 'fa-eye'"></i>
                     </button>
+                    <button v-if="platforms.includes('xhamsterlive')" @click="openBudget()" :title="$t('24h token budget')"
+                        class="h-8 px-2 flex items-center justify-center gap-1 rounded bg-amber-100 text-amber-700 hover:bg-amber-600 hover:text-white text-[10px] font-bold transition-colors">
+                        <i class="fa-solid fa-coins"></i>{{ spend ? spend.spent24h : 0 }} / {{ spend && spend.cap > 0 ? spend.cap : '∞' }}
+                    </button>
                     <button @click="openLogLevel()" :title="$t('Log Level — sets how much the server writes to its log at runtime. TRACE/DEBUG help when debugging a room; INFO and above keep the log small.')"
                         class="h-8 px-2 flex items-center justify-center gap-1.5 rounded bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200 text-[10px] font-bold tracking-wide transition-colors">
                         <i class="fa-solid fa-bug text-xs"></i>{{ logLevel }}
@@ -427,7 +431,11 @@
                             </td>
                             <td class="px-2 py-1.5 text-center text-xs text-slate-500">
                                 {{room.roomStatus}}
-                                <span v-if="room.error" class="block text-red-700" :title="room.error">{{room.error}}</span>
+                    <span v-if="room.error" class="block text-red-700" :title="room.error">{{room.error}}</span>
+                                <span v-if="room.payment" class="block text-[10px] text-amber-700" :title="room.payment.operationId">
+                                    {{ room.payment.state }}<template v-if="room.payment.reasonCode"> · {{ room.payment.reasonCode }}</template>
+                                    <template v-if="room.payment.unsettledAmount"> · {{ room.payment.unsettledAmount }} ⓘ</template>
+                                </span>
                                 <span v-if="room.hint"
                                     class="block mx-auto mt-0.5 max-w-[11rem] truncate text-[10px] text-amber-700 leading-tight"
                                     :title="hintText(room.hint)">
@@ -891,6 +899,37 @@
                 </label>
             </div>
 
+            <template v-if="settingsRoom.platform === 'xhamsterlive'">
+                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">{{ $t('Paid show price caps (0 = no cap)') }}</div>
+                <div class="grid grid-cols-2 gap-3 mb-5">
+                    <label class="text-xs text-slate-500 dark:text-slate-400">
+                        {{ $t('Max ticket rate') }}
+                        <input v-model.number="settingsMaxTicket" type="number" min="0" step="1"
+                            class="mt-1 w-full px-2 py-1 text-xs border border-slate-200 rounded bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
+                    </label>
+                    <label class="text-xs text-slate-500 dark:text-slate-400">
+                        {{ $t('Max group minute rate') }}
+                        <input v-model.number="settingsMaxGroup" type="number" min="0" step="1"
+                            class="mt-1 w-full px-2 py-1 text-xs border border-slate-200 rounded bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
+                    </label>
+                </div>
+                <div v-if="settingsRoom.payment" class="mb-5 p-3 rounded border border-amber-200 bg-amber-50 dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200">
+                    <div class="font-semibold mb-1">{{ $t('Payment status') }}: {{ settingsRoom.payment.state }}</div>
+                    <div v-if="settingsRoom.payment.reasonCode">{{ $t('Reason') }}: {{ settingsRoom.payment.reasonCode }}</div>
+                    <div v-if="settingsRoom.payment.operationId" class="font-mono break-all">{{ $t('Operation') }}: {{ settingsRoom.payment.operationId }}</div>
+                    <div v-if="settingsRoom.payment.unsettledAmount != null">{{ $t('Unsettled amount') }}: {{ settingsRoom.payment.unsettledAmount }}</div>
+                    <div class="mt-2 flex flex-wrap gap-2">
+                        <button v-if="settingsRoom.payment.clearAllowed" @click="paymentAdmin('clear', settingsRoom.payment)"
+                            class="px-2 py-1 rounded bg-amber-600 text-white">{{ $t('Clear unresolved payment') }}</button>
+                        <button v-if="settingsRoom.payment.writeOffAllowed" @click="paymentAdmin('write-off', settingsRoom.payment)"
+                            class="px-2 py-1 rounded bg-red-600 text-white">{{ $t('Write off accepted payment') }}</button>
+                        <button v-if="settingsRoom.payment.reconcileAllowed" @click="paymentAdmin('reconcile', settingsRoom.payment)"
+                            class="px-2 py-1 rounded bg-indigo-600 text-white">{{ $t('Reconcile unsettled amount') }}</button>
+                    </div>
+                    <p class="mt-2 text-[10px] text-slate-500">{{ $t('Clear, write-off and reconcile never unlock another purchase in this episode; only a new observable episode or the old obligation token can be used.') }}</p>
+                </div>
+            </template>
+
             <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">{{ $t('Limits') }}</div>
             <div class="grid grid-cols-2 gap-3 mb-5">
                 <label class="text-xs text-slate-500 dark:text-slate-400">
@@ -919,6 +958,33 @@
     </div>
 
     <!-- Favorites Import Dialog -->
+    <div v-if="budgetDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
+        @click.self="budgetDialog=false">
+        <div class="bg-white dark:bg-slate-800 rounded-xl shadow-2xl p-6 w-[90vw] max-w-md">
+            <div class="flex justify-between items-center mb-4">
+                <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100">
+                    <i class="fa-solid fa-coins text-amber-500 mr-2"></i>{{ $t('24h token budget') }}
+                </h2>
+                <button @click="budgetDialog=false" class="text-slate-400 hover:text-slate-600"><i class="fas fa-times"></i></button>
+            </div>
+            <div v-if="spend" class="text-sm text-slate-700 dark:text-slate-200 space-y-1 mb-4">
+                <div>{{ $t('Spent in the last 24h') }}: <b>{{ spend.spent24h }}</b></div>
+                <div class="text-xs">{{ $t('Ticket') }}: {{ spend.kinds.ticket || 0 }} · {{ $t('Group minute') }}: {{ spend.kinds.group || 0 }} · {{ $t('Private minute') }}: {{ spend.kinds.private || 0 }}</div>
+                <div v-if="spend.cap > 0 && spend.spent24h >= spend.cap" class="text-red-600 font-semibold">{{ $t('Daily token budget is exhausted') }}</div>
+            </div>
+            <label class="block text-xs text-slate-500 dark:text-slate-400 mb-4">
+                {{ $t('daily token cap (0 = unlimited)') }}
+                <input v-model="budgetCap" type="text" inputmode="numeric"
+                    class="mt-1 w-full px-2 py-1 text-sm border border-slate-200 rounded bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
+            </label>
+            <p class="text-[10px] text-slate-500 mb-3">{{ $t('Local conservative ledger, not a platform bill. The cap applies across all rooms and accounts.') }}</p>
+            <div class="flex justify-end gap-2">
+                <button @click="saveBudget()" class="px-4 py-2 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-sm"><i class="fa-solid fa-floppy-disk mr-1"></i>{{ $t('Save') }}</button>
+                <button @click="budgetDialog=false" class="px-4 py-2 rounded bg-slate-100 dark:bg-slate-700 text-sm">{{ $t('Close') }}</button>
+            </div>
+        </div>
+    </div>
+
     <div v-if="favoritesDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
         @click.self="favoritesDialog=false">
         <div class="bg-white dark:bg-slate-800 rounded-xl shadow-2xl p-6 w-[90vw] max-w-2xl max-h-[85vh] overflow-y-auto">
@@ -1068,6 +1134,11 @@
                     settingsRoom: null, // room whose settings dialog is open
                     settingsTime: 0,    // time limit shown in that dialog (seconds, 0 = unlimited)
                     settingsSize: '',   // size limit shown in that dialog (e.g. "1G", empty = unlimited)
+                    settingsMaxTicket: 0,
+                    settingsMaxGroup: 0,
+                    budgetDialog: false,
+                    budgetCap: '0',
+                    spend: null,
                     allUrls: [],
                     imagePreview: false,
                     // roomId -> {count, columns, rows, cellWidth, cellHeight, samples:[{index, at}]}
@@ -1178,6 +1249,32 @@
                             'Public shows': '公开秀', 'Free spy': '免费偷窥',
                             'Private shows': '私密秀', 'Group shows': '群秀',
                             'Paid ticket': '付费票务', 'Paid private': '付费私密',
+                            'Paid autogroup': '自动群秀（按分钟）',
+                            'Buy a ticket to record ticket group shows': '购买一次性门票以录制票务群秀',
+                            'Join per-minute group shows and pay per minute': '加入按分钟计费的群秀并按分钟扣费',
+                            '24h token budget': '24 小时代币预算',
+                            'Paid show price caps (0 = no cap)': '付费秀价格上限（0 表示不限）',
+                            'Max ticket rate': '单次门票上限', 'Max group minute rate': '群秀每分钟上限',
+                            'Payment status': '支付状态', 'Reason': '原因', 'Operation': '操作编号',
+                            'Unsettled amount': '未结清占用', 'Clear unresolved payment': '清除未决支付',
+                            'Write off accepted payment': '核销已受理支付', 'Reconcile unsettled amount': '对账未结清金额',
+                            'Clear, write-off and reconcile never unlock another purchase in this episode; only a new observable episode or the old obligation token can be used.':
+                                '清除、核销与对账都不会解除本场再次购买的禁止；只有可观察的新场次或旧义务的令牌才能继续使用。',
+                            'Spent in the last 24h': '最近 24 小时已花费', 'Group minute': '群秀分钟', 'Private minute': '私密分钟',
+                            'Daily token budget is exhausted': '每日代币预算已耗尽', 'daily token cap (0 = unlimited)': '每日代币上限（0 表示不限）',
+                            'Local conservative ledger, not a platform bill. The cap applies across all rooms and accounts.':
+                                '本地保守账本，不是平台账单；上限跨所有房间与账号合计。',
+                            'Invalid price cap': '无效价格上限', 'daily token cap must be a non-negative integer': '每日代币上限必须是非负整数',
+                            'Saved': '已保存', 'Reason (required, kept in the audit log)': '原因（必填，写入审计日志）',
+                            'Write-off may already have charged the account. Keep the charge and unsettled hold? This does not unlock another purchase in this episode.':
+                                '核销时账号可能已被扣费；将保留预算扣费与未结清占用。此操作不会解除本场再次购买禁止。',
+                            'Remaining unsettled amount (verify the platform balance first; misuse can overspend)': '剩余未结清金额（请先核实平台余额；误用可能导致透支）',
+                            'Invalid unsettled amount': '无效的未结清金额',
+                            'This changes the local available balance only. It does not refund or unlock another purchase in this episode. Continue?':
+                                '此操作只调整本地可用余额，不退款，也不解除本场再次购买禁止。继续吗？',
+                            'Clear only the unresolved operation? It may already have charged if its outcome was unknown. The current episode remains blocked.':
+                                '只清除未决操作记录？结果未知时账号可能已被扣费。当前场次仍然禁止再次购买。',
+                            'Payment operation updated': '支付状态已更新',
                             'Record the public (free) shows': '录制公开（免费）秀',
                             'Record private shows you can watch for free': '有免费偷窥额度时录制私密秀',
                             'Record private shows with configured account': '使用已配置账号录制私密秀',
@@ -1525,6 +1622,8 @@
                     this.settingsRoom = room;
                     this.settingsTime = room.timeLimit > 0 ? Math.round(room.timeLimit / 1000) : 0;
                     this.settingsSize = this.sizeLimitToken(room.sizeLimitBytes);
+                    this.settingsMaxTicket = Number(room.maxTicketRate || 0);
+                    this.settingsMaxGroup = Number(room.maxGroupRate || 0);
                 },
                 closeRoomSettings() {
                     this.settingsRoom = null;
@@ -1548,6 +1647,9 @@
                     ];
                     if (room.platform === 'xhamsterlive') {
                         rows.push({ key: 'freespy', badge: 'F', field: 'recordFreeSpy', label: this.$t('Free spy'), hint: this.$t('Record private shows you can watch for free') });
+                        rows.push({ key: 'ticket', badge: 'T', field: 'autoPayTicket', label: this.$t('Paid ticket'), hint: this.$t('Buy a ticket to record ticket group shows') });
+                        rows.push({ key: 'autogroup', badge: 'AG', field: 'autoPayGroup', label: this.$t('Paid autogroup'), hint: this.$t('Join per-minute group shows and pay per minute') });
+                        rows.push({ key: 'paidspy', badge: 'PS', field: 'autoPaySpy', label: this.$t('Paid private'), hint: this.$t('Spend tokens to record private shows') });
                     } else if (room.platform === 'chaturbate') {
                         rows.push({ key: 'private', badge: 'Pr', field: 'recordPrivate', label: this.$t('Private shows'), hint: this.$t('Record private shows with configured account') });
                         rows.push({ key: 'group', badge: 'G', field: 'recordGroup', label: this.$t('Group shows'), hint: this.$t('Record group shows with configured account') });
@@ -1579,8 +1681,57 @@
                         this.showToast(await r1.text());
                         const r2 = await api(`${HOST}/sizelimit?id=${this.settingsRoom.id}&size=${encodeURIComponent(size)}`);
                         this.showToast(await r2.text());
-                        if (r1.ok || r2.ok) await this.fetchdata();
+                        let ok = r1.ok || r2.ok;
+                        if (this.settingsRoom.platform === 'xhamsterlive') {
+                            for (const [kind, value] of [['ticket', this.settingsMaxTicket], ['group', this.settingsMaxGroup]]) {
+                                const cap = Number(value);
+                                if (!Number.isSafeInteger(cap) || cap < 0) { this.showToast(this.$t('Invalid price cap'), 'error'); continue; }
+                                const r = await api(`${HOST}/ratecap?id=${this.settingsRoom.id}&kind=${kind}&v=${cap}`);
+                                this.showToast(await r.text());
+                                ok = ok || r.ok;
+                            }
+                        }
+                        if (ok) await this.fetchdata();
                     } catch (e) { this.showToast(this.$t('Network Error'), "error"); }
+                },
+                async openBudget() {
+                    this.budgetDialog = true;
+                    try {
+                        const r = await api(`${HOST}/spend`);
+                        if (r.ok) this.spend = await r.json();
+                        this.budgetCap = String((this.spend && this.spend.cap) || 0);
+                    } catch (e) { this.showToast(this.$t('Network Error'), 'error'); }
+                },
+                async saveBudget() {
+                    const raw = String(this.budgetCap || '').trim();
+                    if (!/^[0-9]+$/.test(raw)) { this.showToast(this.$t('daily token cap must be a non-negative integer'), 'error'); return; }
+                    try {
+                        const r = await api(`${HOST}/spend/cap`, { method: 'POST', body: new URLSearchParams({ cap: raw }) });
+                        if (!r.ok) { this.showToast(await r.text(), 'error'); return; }
+                        this.spend = await r.json();
+                        this.showToast(this.$t('Saved'));
+                    } catch (e) { this.showToast(this.$t('Network Error'), 'error'); }
+                },
+                async paymentAdmin(action, payment) {
+                    if (!payment || !payment.operationId) return;
+                    const reason = window.prompt(this.$t('Reason (required, kept in the audit log)'));
+                    if (!reason || !reason.trim()) return;
+                    const form = new URLSearchParams({ operationId: payment.operationId, reason: reason.trim(), operator: 'ui' });
+                    if (action === 'write-off') {
+                        if (!window.confirm(this.$t('Write-off may already have charged the account. Keep the charge and unsettled hold? This does not unlock another purchase in this episode.'))) return;
+                    }
+                    if (action === 'reconcile') {
+                        const raw = window.prompt(this.$t('Remaining unsettled amount (verify the platform balance first; misuse can overspend)'), '0');
+                        if (raw === null || !/^[0-9]+$/.test(raw.trim())) { this.showToast(this.$t('Invalid unsettled amount'), 'error'); return; }
+                        if (!window.confirm(this.$t('This changes the local available balance only. It does not refund or unlock another purchase in this episode. Continue?'))) return;
+                        form.set('remainingUnsettled', raw.trim());
+                    }
+                    if (action === 'clear' && !window.confirm(this.$t('Clear only the unresolved operation? It may already have charged if its outcome was unknown. The current episode remains blocked.'))) return;
+                    try {
+                        const r = await api(`${HOST}/payments/${action}`, { method: 'POST', body: form });
+                        this.showToast(r.ok ? this.$t('Payment operation updated') : await r.text(), r.ok ? 'success' : 'error');
+                        if (r.ok) await this.fetchdata();
+                    } catch (e) { this.showToast(this.$t('Network Error'), 'error'); }
                 },
                 async action(actionType, roomId) {
                     try {
@@ -1731,6 +1882,8 @@
                             });
                         }
 
+                        const sessionById = {};
+                        for (const session of d.sessions || []) sessionById[session.roomId] = session;
                         for (const room of d.listv2) {
                             Object.assign(newRoomInfo[room.room.id], {
                                 listening: room.listening,
@@ -1739,6 +1892,7 @@
                                 sessionQuality: room.session.quality,
                                 sessionStartTime: room.session.startTime || 0,
                                 roomStatus: room.room.status,
+                                payment: sessionById[room.room.id]?.payment || null,
                                 ...room.room,
                             });
                         }
@@ -1754,6 +1908,7 @@
                         }
 
                         this.roomInfo = newRoomInfo;
+                        if (d.spend) this.spend = d.spend;
                         if (this.settingsRoom) this.settingsRoom = newRoomInfo[this.settingsRoom.id] || null;
                         const MAX_NETWORK_LOG_LINES = 500;
                         // A row whose url left the in-flight list has finished: its line stays in the

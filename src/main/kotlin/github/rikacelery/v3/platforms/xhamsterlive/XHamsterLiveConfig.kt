@@ -88,17 +88,32 @@ data class XHamsterLiveAccessPolicy(
     val recordPublic: Boolean = true,
     val recordFreeSpy: Boolean = true,
     val autoPayTicket: Boolean = false,
-    val autoPaySpy: Boolean = false
+    val autoPaySpy: Boolean = false,
+    val autoPayGroup: Boolean = false,
+    val maxTicketRate: Long = 0,
+    val maxGroupRate: Long = 0
 ) {
     companion object {
-        private val ALLOWED_KEYS = setOf("recordPublic", "recordFreeSpy", "autoPayTicket", "autoPaySpy")
+        private val BOOL_KEYS = setOf("recordPublic", "recordFreeSpy", "autoPayTicket", "autoPaySpy", "autoPayGroup")
+        private val LONG_KEYS = setOf("maxTicketRate", "maxGroupRate")
+        private val ALLOWED_KEYS = BOOL_KEYS + LONG_KEYS
 
         fun validate(policy: JsonObject) {
             for ((key, value) in policy) {
                 require(key in ALLOWED_KEYS) { "Unsupported xhamsterlive access policy key: $key" }
                 val primitive = value as? JsonPrimitive
-                require(primitive != null && !primitive.isString && primitive.booleanOrNull != null) {
-                    "xhamsterlive access policy '$key' must be a boolean"
+                require(primitive != null && !primitive.isString) {
+                    "xhamsterlive access policy '$key' has an invalid type"
+                }
+                if (key in BOOL_KEYS) {
+                    require(primitive.booleanOrNull != null) {
+                        "xhamsterlive access policy '$key' must be a boolean"
+                    }
+                } else {
+                    val n = primitive.longOrNull
+                    require(n != null && n >= 0) {
+                        "xhamsterlive access policy '$key' must be a non-negative Long"
+                    }
                 }
             }
         }
@@ -107,11 +122,15 @@ data class XHamsterLiveAccessPolicy(
             validate(policy)
             fun bool(key: String, default: Boolean): Boolean =
                 (policy[key] as? JsonPrimitive)?.booleanOrNull ?: default
+            fun long(key: String): Long = (policy[key] as? JsonPrimitive)?.longOrNull ?: 0L
             return XHamsterLiveAccessPolicy(
                 recordPublic = bool("recordPublic", true),
                 recordFreeSpy = bool("recordFreeSpy", true),
                 autoPayTicket = bool("autoPayTicket", false),
-                autoPaySpy = bool("autoPaySpy", false)
+                autoPaySpy = bool("autoPaySpy", false),
+                autoPayGroup = bool("autoPayGroup", false),
+                maxTicketRate = long("maxTicketRate"),
+                maxGroupRate = long("maxGroupRate")
             )
         }
     }
