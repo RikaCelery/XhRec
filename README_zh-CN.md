@@ -143,14 +143,16 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 
 ### ManyVids RTC 适配器
 
-`platform-framework` 注册了 `manyvids` 平台。它实现 Agora 网关/ORTC 信令，直接使用浏览器原生
-WebRTC（不使用 Agora SDK）接收公开房间的 VP8/Opus 轨道，并以连续 WebM 写入磁盘。
-运行时需要 Node.js ≥ 22、Chrome/Chromium，以及仓库内的
-[`tools/manyvids-rtc/`](tools/manyvids-rtc/README.md) helper；配置从 `manyvids.json` 或
-`XHREC_MANYVIDS_CONFIG` 读取。连续 RTC 源要求房间通过 `POST /settings?id=<id>` 允许
-`allowedCuts=["RECONNECT"]` 与 `allowedOutputs=["RAW_ARCHIVE"]`（默认的 HLS 要求不会接受连续源）。
-目前仅支持公开访客房间，不处理私有/付费入场。完整协议、配置、命令和限制见
-[`tools/manyvids-rtc/README.md`](tools/manyvids-rtc/README.md)。
+`platform-framework` 注册了 `manyvids` 平台。它启动独立的 Go 代理
+[`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md)，由代理使用 **Agora 官方
+Server Gateway Go SDK** 加入公开频道并接收媒体，再经 ffmpeg 输出标准 MPEG-TS
+（H.264/AAC）交给 `ContinuousDriver` 写成 `.ts` 原始归档。该链路不使用浏览器、
+MediaRecorder、Node.js 或 Java 运行时。构建需要 Go ≥ 1.21 和 Agora native SDK；
+配置从 `manyvids.json` 或 `XHREC_MANYVIDS_CONFIG` 读取。连续 RTC 源要求房间通过
+`POST /settings?id=<id>` 允许 `allowedCuts=["RECONNECT"]` 与
+`allowedOutputs=["RAW_ARCHIVE"]`（默认 HLS 要求不会接受连续源）。目前仅支持公开访客
+房间，不处理私有/付费入场。架构、构建、配置、协议/容器限制见
+[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md)。
 
 ### users.txt
 

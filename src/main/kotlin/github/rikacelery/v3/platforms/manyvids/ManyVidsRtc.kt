@@ -12,6 +12,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.ArrayDeque
@@ -20,14 +21,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = LoggerFactory.getLogger("github.rikacelery.v3.platforms.manyvids.ManyVidsRtc")
 
-/** A running RTC helper process. Implementations own the process lifetime. */
+/** A running Agora proxy process. Implementations own the process lifetime. */
 interface ManyVidsRtcStream {
     val input: InputStream
 
     /** Null while still running, or the process exit code after it exits. */
     fun exitValue(): Int?
 
-    /** Closes the helper's stdin and waits briefly for its graceful exit. */
+    /** Closes the proxy's stdin and waits briefly for its graceful exit. */
     fun close()
 
     /** Recent diagnostic tail. Must never contain tokens or signed URLs. */
@@ -38,41 +39,61 @@ fun interface ManyVidsRtcStreamLauncher {
     fun launch(room: ManyVidsRoom): ManyVidsRtcStream
 }
 
-/** Launches the Node/Chrome helper that implements Agora ORTC reception without Agora's SDK. */
+/**
+ * Launches the native Go proxy that uses Agora's official Server Gateway SDK and
+ * outputs standard MPEG-TS (H.264/AAC) on stdout.
+ */
 class DefaultManyVidsRtcStreamLauncher(
     private val config: ManyVidsConfig
 ) : ManyVidsRtcStreamLauncher {
     override fun launch(room: ManyVidsRoom): ManyVidsRtcStream {
         val command = command(room)
-        logger.debug("Starting manyvids RTC helper for {}", room.slug)
-        val process = ProcessBuilder(command).start()
+        logger.debug("Starting manyvids Agora proxy for {}", room.slug)
+        val builder = ProcessBuilder(command)
+        configureNativeLibraryPath(builder)
+        val process = builder.start()
         return ProcessManyVidsRtcStream(process, room.slug)
     }
 
     internal fun command(room: ManyVidsRoom): List<String> = buildList {
-        add(config.nodePath)
-        add(config.helperPath)
+        add(config.proxyPath)
         add("--url")
         add("https://www.manyvids.com/live/cam/${room.slug}")
         add("--stdout")
         add("--stop-on-stdin-eof")
-        add("--chunk-ms")
-        add(config.chunkMs.toString())
+        add("--ffmpeg")
+        add(config.ffmpegPath)
+        add("--preset")
+        add(config.preset)
         add("--video-bitrate")
         add(config.videoBitrate.toString())
         add("--audio-bitrate")
         add(config.audioBitrate.toString())
-        add("--audio-grace-ms")
-        add(config.audioGraceMs.toString())
         add("--start-timeout")
-        add(config.startTimeoutSeconds.toString())
-        if (config.headed) add("--headed")
-        if (config.chromeSandbox) add("--chrome-sandbox")
-        config.chromePath?.takeIf(String::isNotBlank)?.let {
-            add("--chrome")
-            add(it)
+        add("${config.startTimeoutSeconds}s")
+        add("--idle-timeout")
+        add("${config.idleTimeoutSeconds}s")
+        if (config.verboseProxy) add("--verbose")
+    }
+
+    private fun configureNativeLibraryPath(builder: ProcessBuilder) {
+        val proxyFile = File(config.proxyPath)
+        val parent = proxyFile.parentFile ?: return
+        val nativeDir = File(parent, "native")
+        if (!nativeDir.isDirectory) return
+        val osName = System.getProperty("os.name").lowercase()
+        val variable = when {
+            osName.contains("mac") -> "DYLD_LIBRARY_PATH"
+            osName.contains("win") -> "PATH"
+            else -> "LD_LIBRARY_PATH"
         }
-        if (config.verboseHelper) add("--verbose")
+        val environment = builder.environment()
+        val previous = environment[variable]?.takeIf(String::isNotBlank)
+        environment[variable] = if (previous == null) {
+            nativeDir.absolutePath
+        } else {
+            nativeDir.absolutePath + File.pathSeparator + previous
+        }
     }
 }
 
@@ -95,13 +116,13 @@ private class ProcessManyVidsRtcStream(
                             if (tail.size >= 40) tail.removeFirst()
                             tail.addLast(line)
                         }
-                        logger.debug("manyvids-rtc[{}] {}", slug, line)
+                        logger.debug("manyvids-proxy[{}] {}", slug, line)
                     }
                 }
             } catch (e: IOException) {
-                logger.debug("manyvids-rtc[{}] stderr reader ended: {}", slug, e.javaClass.simpleName)
+                logger.debug("manyvids-proxy[{}] stderr reader ended: {}", slug, e.javaClass.simpleName)
             }
-        }, "manyvids-rtc-stderr-$slug").apply {
+        }, "manyvids-proxy-stderr-$slug").apply {
             isDaemon = true
             start()
         }
@@ -120,8 +141,8 @@ private class ProcessManyVidsRtcStream(
             // Already closed.
         }
         // The framework stops reading at a cut boundary. Keep draining stdout so the
-        // helper can flush its last MediaRecorder block, close Chrome and exit instead
-        // of blocking on a full pipe or leaving an orphan Chrome process behind.
+        // proxy can flush its final MPEG-TS packets and stop ffmpeg instead of blocking
+        // on a full pipe or leaving an orphan child process behind.
         val drainer = Thread({
             val buffer = ByteArray(8 * 1024)
             try {
@@ -133,7 +154,7 @@ private class ProcessManyVidsRtcStream(
             } catch (_: IOException) {
                 // Process was terminated.
             }
-        }, "manyvids-rtc-drain").apply {
+        }, "manyvids-proxy-drain").apply {
             isDaemon = true
             start()
         }
@@ -157,8 +178,8 @@ private class ProcessManyVidsRtcStream(
 }
 
 /**
- * Presents the helper's WebM stdout as a continuous stream to the framework. The
- * writer stores the WebM bytes as a raw archive; cuts are reconnect-only.
+ * Presents the proxy's MPEG-TS/H.264/AAC stdout as a continuous stream to the
+ * framework. The writer stores those bytes as a raw archive; cuts are reconnect-only.
  */
 class ManyVidsRtcDriver(
     private val room: ManyVidsRoom,
@@ -196,7 +217,7 @@ private class ManyVidsRtcReader(
             if (count < 0) {
                 val exit = stream.exitValue()
                 if (exit != null && exit != 0) {
-                    throw DriverError.Temporary("manyvids rtc helper exited $exit: ${stream.lastError.orEmpty()}")
+                    throw DriverError.Temporary("manyvids Agora proxy exited $exit: ${stream.lastError.orEmpty()}")
                 }
                 return null
             }

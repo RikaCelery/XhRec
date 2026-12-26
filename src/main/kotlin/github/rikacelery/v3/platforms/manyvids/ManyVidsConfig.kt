@@ -9,31 +9,28 @@ val MANYVIDS_PLATFORM_ID = PlatformId("manyvids")
 
 data class ManyVidsConfig(
     val platformHosts: List<String> = DEFAULT_PLATFORM_HOSTS,
-    val nodePath: String = DEFAULT_NODE_PATH,
-    val helperPath: String = DEFAULT_HELPER_PATH,
-    val chromePath: String? = DEFAULT_CHROME_PATH,
-    val headed: Boolean = false,
-    val chromeSandbox: Boolean = false,
+    val proxyPath: String = DEFAULT_PROXY_PATH,
+    val ffmpegPath: String = DEFAULT_FFMPEG_PATH,
+    val preset: String = "veryfast",
     val videoBitrate: Int = 4_000_000,
     val audioBitrate: Int = 128_000,
-    val chunkMs: Int = 1000,
-    val audioGraceMs: Int = 2000,
     val startTimeoutSeconds: Int = 45,
+    val idleTimeoutSeconds: Int = 30,
     val cacheTtlMs: Long = 10_000L,
     val streamBufferBytes: Int = 64 * 1024,
-    val verboseHelper: Boolean = false
+    val verboseProxy: Boolean = false
 ) {
     init {
         require(platformHosts.isNotEmpty() && platformHosts.all { it.isNotBlank() && "://" !in it }) {
             "platformHosts must contain non-empty host names without a scheme"
         }
-        require(nodePath.isNotBlank()) { "nodePath must not be blank" }
-        require(helperPath.isNotBlank()) { "helperPath must not be blank" }
+        require(proxyPath.isNotBlank()) { "proxyPath must not be blank" }
+        require(ffmpegPath.isNotBlank()) { "ffmpegPath must not be blank" }
+        require(preset.isNotBlank()) { "preset must not be blank" }
         require(videoBitrate > 0) { "videoBitrate must be positive" }
         require(audioBitrate > 0) { "audioBitrate must be positive" }
-        require(chunkMs in 100..60_000) { "chunkMs must be between 100 and 60000" }
-        require(audioGraceMs in 0..60_000) { "audioGraceMs must be between 0 and 60000" }
         require(startTimeoutSeconds in 1..600) { "startTimeoutSeconds must be between 1 and 600" }
+        require(idleTimeoutSeconds in 0..3600) { "idleTimeoutSeconds must be between 0 and 3600" }
         require(cacheTtlMs >= 0) { "cacheTtlMs must not be negative" }
         require(streamBufferBytes in 1024..(4 * 1024 * 1024)) {
             "streamBufferBytes must be between 1024 and 4194304"
@@ -42,11 +39,11 @@ data class ManyVidsConfig(
 
     companion object {
         val DEFAULT_PLATFORM_HOSTS = listOf("www.manyvids.com")
-        const val DEFAULT_HELPER_PATH = "tools/manyvids-rtc/record-stream.mjs"
-        val DEFAULT_NODE_PATH: String =
-            System.getenv("XHREC_NODE_PATH")?.takeIf(String::isNotBlank) ?: "node"
-        val DEFAULT_CHROME_PATH: String? =
-            System.getenv("CHROME_PATH")?.takeIf(String::isNotBlank) ?: System.getenv("CHROME_BIN")
+        val DEFAULT_PROXY_PATH: String =
+            System.getenv("XHREC_MANYVIDS_PROXY")?.takeIf(String::isNotBlank)
+                ?: "tools/manyvids-proxy/bin/manyvids-proxy"
+        val DEFAULT_FFMPEG_PATH: String =
+            System.getenv("FFMPEG_PATH")?.takeIf(String::isNotBlank) ?: "ffmpeg"
 
         private val logger = LoggerFactory.getLogger(ManyVidsConfig::class.java)
 
@@ -65,25 +62,25 @@ data class ManyVidsConfig(
                 ?.distinct()
                 ?.ifEmpty { null }
                 ?: DEFAULT_PLATFORM_HOSTS
-            val chrome = (json["chromePath"] as? JsonPrimitive)?.contentOrNull
-                ?.takeIf(String::isNotBlank)
-                ?: DEFAULT_CHROME_PATH
             val defaults = ManyVidsConfig()
+            val proxyPath = (json["proxyPath"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf(String::isNotBlank)
+                ?: defaults.proxyPath
+            val ffmpegPath = (json["ffmpegPath"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf(String::isNotBlank)
+                ?: defaults.ffmpegPath
             return ManyVidsConfig(
                 platformHosts = hosts,
-                nodePath = string("nodePath", defaults.nodePath),
-                helperPath = string("helperPath", defaults.helperPath),
-                chromePath = chrome,
-                headed = bool("headed", defaults.headed),
-                chromeSandbox = bool("chromeSandbox", defaults.chromeSandbox),
+                proxyPath = proxyPath,
+                ffmpegPath = ffmpegPath,
+                preset = string("preset", defaults.preset),
                 videoBitrate = int("videoBitrate", defaults.videoBitrate),
                 audioBitrate = int("audioBitrate", defaults.audioBitrate),
-                chunkMs = int("chunkMs", defaults.chunkMs),
-                audioGraceMs = int("audioGraceMs", defaults.audioGraceMs),
                 startTimeoutSeconds = int("startTimeoutSeconds", defaults.startTimeoutSeconds),
+                idleTimeoutSeconds = int("idleTimeoutSeconds", defaults.idleTimeoutSeconds),
                 cacheTtlMs = long("cacheTtlMs", defaults.cacheTtlMs),
                 streamBufferBytes = int("streamBufferBytes", defaults.streamBufferBytes),
-                verboseHelper = bool("verboseHelper", defaults.verboseHelper)
+                verboseProxy = bool("verboseProxy", defaults.verboseProxy)
             )
         }
 

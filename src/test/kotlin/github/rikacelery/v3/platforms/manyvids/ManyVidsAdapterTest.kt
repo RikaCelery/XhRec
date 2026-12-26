@@ -100,37 +100,34 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `config parses helper options and rejects invalid values`() {
+    fun `config parses proxy options and rejects invalid values`() {
         val config = ManyVidsConfig.fromJson(buildJsonObject {
             put("platformHosts", kotlinx.serialization.json.buildJsonArray {
                 add(kotlinx.serialization.json.JsonPrimitive("www.manyvids.com"))
                 add(kotlinx.serialization.json.JsonPrimitive("www.manyvids.com"))
             })
-            put("nodePath", "/usr/local/bin/node")
-            put("helperPath", "/app/tools/record-stream.mjs")
-            put("chromePath", "/usr/bin/chromium")
+            put("proxyPath", "/app/tools/manyvids-proxy/bin/manyvids-proxy")
+            put("ffmpegPath", "/usr/local/bin/ffmpeg")
+            put("preset", "ultrafast")
             put("videoBitrate", 2500000)
             put("audioBitrate", 96000)
-            put("chunkMs", 500)
-            put("audioGraceMs", 1200)
             put("startTimeoutSeconds", 12)
+            put("idleTimeoutSeconds", 7)
             put("cacheTtlMs", 0)
-            put("chromeSandbox", true)
-            put("verboseHelper", true)
+            put("verboseProxy", true)
         })
         assertEquals(listOf("www.manyvids.com"), config.platformHosts)
-        assertEquals("/usr/local/bin/node", config.nodePath)
-        assertEquals("/app/tools/record-stream.mjs", config.helperPath)
-        assertEquals("/usr/bin/chromium", config.chromePath)
+        assertEquals("/app/tools/manyvids-proxy/bin/manyvids-proxy", config.proxyPath)
+        assertEquals("/usr/local/bin/ffmpeg", config.ffmpegPath)
+        assertEquals("ultrafast", config.preset)
         assertEquals(2_500_000, config.videoBitrate)
         assertEquals(96_000, config.audioBitrate)
-        assertEquals(500, config.chunkMs)
-        assertEquals(1200, config.audioGraceMs)
         assertEquals(12, config.startTimeoutSeconds)
+        assertEquals(7, config.idleTimeoutSeconds)
         assertEquals(0L, config.cacheTtlMs)
-        assertTrue(config.chromeSandbox)
-        assertTrue(config.verboseHelper)
-        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(chunkMs = 50) }
+        assertTrue(config.verboseProxy)
+        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(preset = "") }
+        assertFailsWith<IllegalArgumentException> { ManyVidsConfig(idleTimeoutSeconds = -1) }
         assertFailsWith<IllegalArgumentException> { ManyVidsConfig(platformHosts = listOf("https://www.manyvids.com")) }
     }
 
@@ -232,7 +229,7 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `media resolver returns continuous webm driver that needs reconnect and raw archive`() = runTest {
+    fun `media resolver returns continuous MPEG-TS driver that needs reconnect and raw archive`() = runTest {
         var html = liveHtml()
         val a = adapter { html(html) }
         val channel = ChannelKey(MANYVIDS_PLATFORM_ID, "abbymora")
@@ -242,7 +239,7 @@ class ManyVidsAdapterTest {
         val source = assertIs<SourceResult.Available>(result).source
         assertIs<ManyVidsRtcDriver>(source.driver)
         assertIs<ContinuousDriver>(source.driver)
-        assertEquals("webm", source.extension)
+        assertEquals("ts", source.extension)
         assertFalse(source.capabilities.independentlyDecodable)
         assertFalse(source.capabilities.stablePositions)
 
@@ -274,33 +271,31 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `helper command forwards config and never has an output argument`() {
+    fun `proxy command forwards native SDK proxy config without browser tooling`() {
         val config = ManyVidsConfig(
-            nodePath = "/opt/node",
-            helperPath = "/app/tools/manyvids-rtc/record-stream.mjs",
-            chromePath = "/opt/chromium",
-            headed = true,
-            chromeSandbox = true,
+            proxyPath = "/app/tools/manyvids-proxy/bin/manyvids-proxy",
+            ffmpegPath = "/opt/ffmpeg",
+            preset = "ultrafast",
             videoBitrate = 2_500_000,
             audioBitrate = 96_000,
-            chunkMs = 500,
-            audioGraceMs = 1200,
             startTimeoutSeconds = 12,
-            verboseHelper = true
+            idleTimeoutSeconds = 7,
+            verboseProxy = true
         )
         val command = DefaultManyVidsRtcStreamLauncher(config)
             .command(ManyVidsRoom("abbymora", "Abbymora", "ONLINE", "PUBLIC"))
-        assertEquals("/opt/node", command[0])
-        assertEquals("/app/tools/manyvids-rtc/record-stream.mjs", command[1])
+        assertEquals("/app/tools/manyvids-proxy/bin/manyvids-proxy", command[0])
         assertTrue(command.contains("--stdout"))
         assertTrue(command.contains("--stop-on-stdin-eof"))
-        assertTrue(command.contains("--headed"))
-        assertTrue(command.contains("--chrome-sandbox"))
         assertTrue(command.contains("--verbose"))
+        assertFalse(command.any { it.contains("node") || it.contains("chrome") || it.contains(".mjs") })
         assertEquals("https://www.manyvids.com/live/cam/abbymora", command[command.indexOf("--url") + 1])
-        assertEquals("/opt/chromium", command[command.indexOf("--chrome") + 1])
+        assertEquals("/opt/ffmpeg", command[command.indexOf("--ffmpeg") + 1])
+        assertEquals("ultrafast", command[command.indexOf("--preset") + 1])
         assertEquals("2500000", command[command.indexOf("--video-bitrate") + 1])
         assertEquals("96000", command[command.indexOf("--audio-bitrate") + 1])
+        assertEquals("12s", command[command.indexOf("--start-timeout") + 1])
+        assertEquals("7s", command[command.indexOf("--idle-timeout") + 1])
         assertFalse(command.any { it == "--out" })
     }
 
@@ -346,11 +341,11 @@ class ManyVidsAdapterTest {
     }
 
     @Test
-    fun `platform runtime records raw webm from manyvids continuous driver`() = runBlocking {
+    fun `platform runtime records raw MPEG-TS from manyvids continuous driver`() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val files = Channel<FileReady>(Channel.UNLIMITED)
         val exits = Channel<SessionExit>(Channel.UNLIMITED)
-        val payload = "WEBM-ONE-CONTINUOUS-STREAM".encodeToByteArray()
+        val payload = "TS-ONE-CONTINUOUS-STREAM".encodeToByteArray()
         val stream = FakeRtcStream(payload, 0)
         val launcher = ManyVidsRtcStreamLauncher { stream }
         val adapter = adapter(config = ManyVidsConfig(cacheTtlMs = 0), launcher = launcher) { html(liveHtml()) }
@@ -381,7 +376,7 @@ class ManyVidsAdapterTest {
             runtime.requests.request<github.rikacelery.v3.events.OkResponse>(ActivateRecordingCmd(roomId))
             val ready = withTimeout(5.seconds) { files.receive() }
             assertEquals(roomId, ready.roomId)
-            assertEquals("webm", ready.file.extension)
+            assertEquals("ts", ready.file.extension)
             assertContentEquals(payload, ready.file.readBytes())
             withTimeout(5.seconds) { exits.receive() }
             assertTrue(stream.closed)

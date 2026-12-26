@@ -120,7 +120,7 @@ class ManyVidsAdapter(
                             independentlyDecodable = false
                         ),
                         timeline = null,
-                        extension = "webm"
+                        extension = "ts"
                     )
                 )
             }

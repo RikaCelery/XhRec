@@ -153,16 +153,18 @@ All domains can also be managed at runtime from the WebUI (network icon in the t
 
 ### ManyVids RTC adapter
 
-The `platform-framework` registry includes the `manyvids` platform. Its adapter implements Agora
-gateway/ORTC signaling itself and uses native browser WebRTC (no Agora SDK) to receive public-room
-VP8/Opus tracks as a continuous WebM stream. The runtime requirements are Node.js ≥ 22,
-Chrome/Chromium and the repository helper under [`tools/manyvids-rtc/`](tools/manyvids-rtc/README.md);
-configuration lives in `manyvids.json` or `XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require
-the room to allow `allowedCuts=["RECONNECT"]` and `allowedOutputs=["RAW_ARCHIVE"]` via
-`POST /settings?id=<id>`; the default HLS-oriented requirements reject continuous sources. Only
-public guest rooms are supported (no private/paid access). See
-[`tools/manyvids-rtc/README.md`](tools/manyvids-rtc/README.md) for the protocol, configuration,
-commands and limitations.
+The `platform-framework` registry includes the `manyvids` platform. Its adapter starts the
+standalone Go proxy under [`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md), which uses
+the official **Agora Server Gateway Go SDK** to join a public channel and receive media. The proxy
+uses ffmpeg to expose standard MPEG-TS (H.264/AAC) to the framework's `ContinuousDriver`, which
+archives the raw `.ts` file. No browser, MediaRecorder, Node.js or Java runtime is involved.
+Building the proxy requires Go ≥ 1.21 and Agora's native SDK. Configuration lives in
+`manyvids.json` or `XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require the room to allow
+`allowedCuts=["RECONNECT"]` and `allowedOutputs=["RAW_ARCHIVE"]` via `POST /settings?id=<id>`;
+the default HLS-oriented requirements reject continuous sources. Only public guest rooms are
+supported (no private/paid access). See
+[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md) for architecture, build,
+configuration and runtime limitations.
 
 ### users.txt
 
