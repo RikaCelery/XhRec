@@ -2,6 +2,8 @@
 # This should work in place for testing, but to use it elsewhere, there are things
 # that you will need to update manually if you are familiar with docker.
 # For localhost use https://localhost:8090
+# Run from this directory: cd docker && docker compose up -d --build
+# Relative volumes resolve to docker/config, docker/recordings and docker/tmp.
 services:
   xhrec:
     build:
@@ -25,6 +27,9 @@ services:
       XHREC_CB_CONFIG: /app/config/chaturbate.json
       XHREC_XHLIVE_CONFIG: /app/config/xhamsterlive.json
       XHREC_MANYVIDS_CONFIG: /app/config/manyvids.json
+      # Optional global rolling-24h token budget for XHamsterLive paid shows (0 = unlimited).
+      # Flag > env > payments.json value > 0; an explicit value overrides and is written back.
+      # XHREC_DAILYTOKENS: 500
       # --- Optional: uncomment to override the app's own defaults. ---
       # XHREC_TLS: true          # Enable/disable HTTPS with a self-signed cert (default: true)
       # XHREC_PORT: 8090         # Must match the ports mapping and Dockerfile EXPOSE above if changed
@@ -34,7 +39,10 @@ services:
       # XHREC_MANYVIDS_PROXY_TOKEN: same-token-as-daemon
 
     volumes:
-      # Mount rooms.json, postprocessor.json and optional per-platform JSON files here.
+      # /app/config holds rooms.json, payments.json, postprocessor.json and the optional
+      # per-platform JSON files. Keep it persistent and back it up: payments.json is the only
+      # local record of paid-show obligations and spend. A corrupt ledger fails closed; do not
+      # delete it to "reset" spend. Run only one XhRec instance for a given account/config dir.
       - ./config:/app/config
       # Mount directory where recorded video streams are saved
       - ./recordings:/app/recordings
