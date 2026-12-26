@@ -2,6 +2,7 @@ package github.rikacelery.v3.ml
 
 import github.rikacelery.v3.utils.ModelSchedule
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -59,8 +60,8 @@ object PredictionEngine {
         logger.info("PredictionEngine started (dataDir={}, trainEvery={}ms)", dataDir.absolutePath, trainIntervalMs)
     }
 
-    fun stop() {
-        trainJob?.cancel()
+    suspend fun stop() {
+        trainJob?.cancelAndJoin()
         trainJob = null
         PredictionSampleStore.flush()
         // models already on disk after train; flush samples
@@ -180,6 +181,7 @@ object PredictionEngine {
 
     // ── Training ────────────────────────────────────────────────────────────
 
+    @Synchronized
     fun trainAll() {
         trainSchedule()
         PredictionSampleStore.flush()

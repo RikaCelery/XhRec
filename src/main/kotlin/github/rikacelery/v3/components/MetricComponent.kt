@@ -68,7 +68,7 @@ class MetricComponent(
      * two, which is what makes "recording but not downloading" alertable instead of something that
      * also fires for every offline room.
      */
-    private val recording = ConcurrentHashMap.newKeySet<Long>()
+    private val recording = ConcurrentHashMap<Long, Long>()
 
     override suspend fun onStart(scope: CoroutineScope) {
         // One collector preserves ordering across event types, including immediate
@@ -205,7 +205,7 @@ class MetricComponent(
                     // makes a restart visible: without it the counter climbs straight through every
                     // cut and the room looks healthy while it is actually restarting every ~10s.
                     m.sessionBytes.set(0)
-                    recording.add(e.roomId)
+                    recording[e.roomId] = System.currentTimeMillis()
                 }
 
                 is RecordingStopped -> {
@@ -248,6 +248,8 @@ class MetricComponent(
             }
         }
     }
+
+    fun recordingStartTime(roomId: Long): Long? = recording[roomId]
 
     fun prometheusText(): String {
         val sb = StringBuilder()
@@ -344,7 +346,7 @@ class MetricComponent(
             }
 
             // `xhrec_recording` answers 0 for every tracked room, so it stays outside the gate below.
-            sb.appendLine("xhrec_recording{roomId=\"$roomId\"} ${if (roomId in recording) 1 else 0}")
+            sb.appendLine("xhrec_recording{roomId=\"$roomId\"} ${if (recording.containsKey(roomId)) 1 else 0}")
 
             // Session-scoped gauges: exported only while a session is running. They describe "the
             // file being written right now, and the segments feeding it", so once the session ends
@@ -353,7 +355,7 @@ class MetricComponent(
             //
             // Gated on the session rather than on "the value is non-zero": `downloading_current` is
             // legitimately zero between polls, and skipping it then would make the series flap.
-            if (roomId !in recording) return@forEach
+            if (!recording.containsKey(roomId)) return@forEach
 
             val avgLatency = synchronized(m) {
                 if (m.latencySamples.isNotEmpty()) m.latencySamples.average() else 0.0

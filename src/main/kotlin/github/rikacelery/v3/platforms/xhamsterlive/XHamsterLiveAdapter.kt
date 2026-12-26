@@ -8,7 +8,7 @@ import github.rikacelery.v3.utils.HttpClientProvider
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.*
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -28,7 +28,7 @@ class XHamsterLiveAdapter(
         "https://$host/thumbs/$ts/$id"
     },
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) : PlatformAdapter, CdnSelectorProvider {
+) : PlatformAdapter, CdnSelectorProvider, PlatformTools {
     constructor() : this(XHamsterLiveConfig.fromEnvOrFile())
 
     override val id: PlatformId = XHAMSTERLIVE_PLATFORM_ID
@@ -45,6 +45,15 @@ class XHamsterLiveAdapter(
         config.accounts.associateBy { it.ref() }
     private val tokensByGrant = ConcurrentHashMap<GrantRef, String>()
     private val freeSpyCandidates = ConcurrentHashMap<EpisodeKey, XHamsterLiveAccount>()
+
+    override fun validateSourceOptions(options: JsonObject) {
+        require(options.keys.all { it == "pkey" }) { "Unknown xhamsterlive source option" }
+        options["pkey"]?.let {
+            require(it is kotlinx.serialization.json.JsonPrimitive && it.isString && it.content.isNotBlank()) {
+                "pkey must be a non-empty string"
+            }
+        }
+    }
 
     override fun validatePolicy(policy: JsonObject) = XHamsterLiveAccessPolicy.validate(policy)
 
@@ -153,7 +162,7 @@ class XHamsterLiveAdapter(
         apiClient.fetchThumbnail(snapshotTs, modelId)
     }
 
-    override val events: PlatformEventSource = XHamsterLiveEventSource(
+    override val events = XHamsterLiveEventSource(
         hosts = config.hosts,
         apiClient = apiClient,
         episodeTracker = episodeTracker,
@@ -162,6 +171,41 @@ class XHamsterLiveAdapter(
         wsUrlBuilder = wsUrlBuilder,
         ioDispatcher = ioDispatcher
     )
+
+    override fun hosts() = Json { encodeDefaults = true }.encodeToJsonElement(config.hosts).jsonObject
+
+    override fun validateHosts(value: JsonObject) {
+        val next = Json.decodeFromJsonElement<XHamsterLiveHosts>(value)
+        val hosts = next.platformHosts + next.webSocketHosts + next.hlsHosts +
+            listOf(next.webHost, next.previewHost, next.thumbHost, next.hlsMasterHost)
+        require(hosts.all { it.matches(Regex("[a-zA-Z0-9.-]+(:[0-9]{1,5})?")) })
+    }
+
+    override fun updateHosts(value: JsonObject) {
+        validateHosts(value)
+        val next = Json.decodeFromJsonElement<XHamsterLiveHosts>(value)
+        config.hosts = next
+        apiClient.updateHosts(next)
+        events.updateHosts(next)
+    }
+
+    override fun users() = config.accounts.map { PublicAccount(it.userId, it.username, it.coins) }
+
+    override suspend fun favoriteIds(users: List<Long>) = config.accounts
+        .filter { it.userId in users && it.cookie.isNotBlank() }
+        .flatMap { account ->
+            try {
+                apiClient.favoriteIds(account)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.distinct()
+
+    override suspend fun favoriteName(id: Long): String? =
+        apiClient.fetchCamInfo(id.toString())["user"]?.jsonObject?.get("user")?.jsonObject
+            ?.get("username")?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
 
     override suspend fun close() {
         tokensByGrant.clear()

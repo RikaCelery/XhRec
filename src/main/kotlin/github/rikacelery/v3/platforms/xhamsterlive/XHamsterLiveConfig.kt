@@ -11,12 +11,15 @@ import kotlin.time.Duration.Companion.seconds
 
 val XHAMSTERLIVE_PLATFORM_ID = PlatformId("xhamsterlive")
 
+@kotlinx.serialization.Serializable
 data class XHamsterLiveHosts(
     val platformHosts: List<String> = DEFAULT_PLATFORM_HOSTS,
     val webSocketHosts: List<String> = DEFAULT_WS_HOSTS,
     val hlsMasterHost: String = DEFAULT_HLS_MASTER_HOST,
     val hlsHosts: List<String> = DEFAULT_HLS_HOSTS,
-    val thumbHost: String = DEFAULT_THUMB_HOST
+    val thumbHost: String = DEFAULT_THUMB_HOST,
+    val webHost: String = "xhamsterlive.com",
+    val previewHost: String = "zh.xhamsterlive.com"
 ) {
     init {
         require(platformHosts.isNotEmpty()) { "platformHosts must not be empty" }
@@ -43,6 +46,7 @@ data class XHamsterLiveHosts(
             webSocketHosts = sanitizeList(raw.webSocketHosts).ifEmpty { DEFAULT_WS_HOSTS },
             hlsMasterHost = raw.hlsMasterHost.trim().trimEnd('/').ifEmpty { DEFAULT_HLS_MASTER_HOST },
             hlsHosts = sanitizeList(raw.hlsHosts).ifEmpty { DEFAULT_HLS_HOSTS },
+            webHost = raw.webHost, previewHost = raw.previewHost,
             thumbHost = raw.thumbHost.trim().trimEnd('/').ifEmpty { DEFAULT_THUMB_HOST }
         )
 
@@ -55,6 +59,8 @@ data class XHamsterLiveHosts(
                     webSocketHosts = strList("webSocketHosts") ?: DEFAULT_WS_HOSTS,
                     hlsMasterHost = (json["hlsMasterHost"] as? JsonPrimitive)?.contentOrNull ?: DEFAULT_HLS_MASTER_HOST,
                     hlsHosts = strList("hlsHosts") ?: DEFAULT_HLS_HOSTS,
+                    webHost = json["webHost"]?.jsonPrimitive?.contentOrNull ?: DEFAULT.webHost,
+                    previewHost = json["previewHost"]?.jsonPrimitive?.contentOrNull ?: DEFAULT.previewHost,
                     thumbHost = (json["thumbHost"] as? JsonPrimitive)?.contentOrNull ?: DEFAULT_THUMB_HOST
                 )
             )
@@ -66,7 +72,8 @@ data class XHamsterLiveAccount(
     val id: String,
     val userId: Long,
     val username: String,
-    val cookie: String
+    val cookie: String,
+    val coins: Long = 0
 ) {
     init {
         require(id.isNotBlank()) { "account id must not be blank" }
@@ -111,7 +118,7 @@ data class XHamsterLiveAccessPolicy(
 }
 
 data class XHamsterLiveConfig(
-    val hosts: XHamsterLiveHosts = XHamsterLiveHosts.DEFAULT,
+    @Volatile var hosts: XHamsterLiveHosts = XHamsterLiveHosts.DEFAULT,
     val streamAuthKey: String = DEFAULT_PKEY,
     val decryptKeys: Map<String, String> = DEFAULT_DECRYPT_KEYS,
     val accounts: List<XHamsterLiveAccount> = emptyList(),
@@ -139,7 +146,7 @@ data class XHamsterLiveConfig(
                 val userId = (obj["userId"] as? JsonPrimitive)?.longOrNull ?: 0L
                 val username = (obj["username"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val cookie = (obj["cookie"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                XHamsterLiveAccount(id, userId, username, cookie)
+                XHamsterLiveAccount(id, userId, username, cookie, obj["coins"]?.jsonPrimitive?.longOrNull ?: 0)
             }.orEmpty()
             return XHamsterLiveConfig(
                 hosts = hosts,

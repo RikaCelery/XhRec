@@ -125,6 +125,18 @@ class CdnSelector(
         if (stat.consecutiveFailures < Int.MAX_VALUE) stat.consecutiveFailures++
     }
 
+    @Synchronized
+    fun clearCooldown(host: String) {
+        for (entries in stats.values) {
+            for ((name, stat) in entries) {
+                if (host.isEmpty() || name == host) {
+                    stat.cooldownUntil = 0
+                    stat.consecutiveFailures = 0
+                }
+            }
+        }
+    }
+
     data class HostSnapshot(
         val host: String,
         val kind: Kind,

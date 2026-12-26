@@ -26,7 +26,8 @@ class PredictionStore(
     private val filePath: String = "xhrec-predictions.json",
     private val appScope: CoroutineScope,
     private val saveIntervalMs: Long = 60_000,
-    private val selectors: List<CdnSelector> = emptyList()
+    private val selectors: List<CdnSelector> = emptyList(),
+    val history: ScheduleHistory = ScheduleHistory()
 ) {
     private val logger = LoggerFactory.getLogger("PredictionStore")
     private val file = File(filePath).absoluteFile
@@ -51,6 +52,7 @@ class PredictionStore(
                 (savedPools.remove(selector.pool) as? JsonObject)?.let { selector.importState(it.toString()) }
             }
             inactivePools = savedPools
+            (root["scheduleHistory"] as? JsonObject)?.let { history.importState(it.toString()) }
             (root["modelSchedule"] as? JsonObject)?.let { ModelSchedule.importState(it.toString()) }
         } catch (e: Exception) {
             logger.warn("Failed to load prediction data from {}", file, e)
@@ -60,12 +62,14 @@ class PredictionStore(
     suspend fun save() = saveMutex.withLock {
         try {
             withContext(Dispatchers.IO) {
+                history.cleanup()
                 ModelSchedule.cleanup()
                 val payload = buildJsonObject {
                     put("cdnPools", buildJsonObject {
                         inactivePools.forEach { (name, state) -> put(name, state) }
                         selectors.forEach { put(it.pool, Json.parseToJsonElement(it.exportState())) }
                     })
+                    put("scheduleHistory", Json.parseToJsonElement(history.exportState()))
                     put("modelSchedule", Json.parseToJsonElement(ModelSchedule.exportState()))
                 }
                 val dir = file.parentFile.toPath()

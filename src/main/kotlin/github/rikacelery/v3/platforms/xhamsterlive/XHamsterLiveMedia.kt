@@ -53,13 +53,14 @@ class XHamsterLiveSegmentedDriver(
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
     private val clientKey: String = "xhlive_${timeline.episode.channel.nativeId}",
     private val stablePositions: Boolean = true,
-    private val cdnSelector: CdnSelector = CdnSelector("xhamsterlive")
+    private val cdnSelector: CdnSelector = CdnSelector("xhamsterlive"),
+    private val currentHosts: () -> List<String> = { hlsHosts }
 ) : SegmentedDriver {
     private val playlistKey = "${clientKey}_m3u8"
     private val segmentKey = "${clientKey}_seg"
     private val playlistClient by lazy { httpClientProvider.proxied(playlistKey, expectSuccess = false) }
     private val segmentClient by lazy { httpClientProvider.proxied(segmentKey, expectSuccess = false) }
-    private val hosts = hlsHosts.toList()
+    private val hosts get() = currentHosts()
     private var prefetched: MediaWindow? = initialWindow
 
     override val positioning: Positioning? = if (stablePositions) XHamsterLivePositioning else null
@@ -212,7 +213,8 @@ class XHamsterLiveMediaSourceResolver(
         val modelId = request.channel.nativeId
         val token = tokenLookup(request.grant)
         val masterClient = httpClientProvider.proxied("xhlive_master_$modelId", expectSuccess = false)
-        val masterUrls = masterUrlBuilder(modelId, config.streamAuthKey, token)
+        val requestedKey = (request.options["pkey"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: config.streamAuthKey
+        val masterUrls = masterUrlBuilder(modelId, requestedKey, token)
 
         val (masterUrl, masterBytes) = try {
             cdnSelector.fetchUrls(masterClient, Kind.MASTER, masterUrls)
@@ -232,7 +234,7 @@ class XHamsterLiveMediaSourceResolver(
         val matchedEntry = parsedMaster.pschKeys.firstNotNullOfOrNull { raw ->
             val keyName = raw.substringAfter(":")
             config.decryptKeys[keyName]?.let { keyName to it }
-        } ?: config.decryptKeys[config.streamAuthKey]?.let { config.streamAuthKey to it }
+        } ?: config.decryptKeys[requestedKey]?.let { requestedKey to it }
             ?: return SourceResult.Unavailable("no matching decrypt key")
 
         val (keyName, decryptKey) = matchedEntry
@@ -276,7 +278,8 @@ class XHamsterLiveMediaSourceResolver(
             httpClientProvider = httpClientProvider,
             clientKey = "xhlive_$modelId",
             stablePositions = stablePositions,
-            cdnSelector = cdnSelector
+            cdnSelector = cdnSelector,
+            currentHosts = { config.hosts.hlsHosts }
         )
         return SourceResult.Available(
             MediaSource(

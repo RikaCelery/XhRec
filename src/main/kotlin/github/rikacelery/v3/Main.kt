@@ -5,13 +5,15 @@ import github.rikacelery.v3.components.*
 import github.rikacelery.v3.core.*
 import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
-import github.rikacelery.v3.ml.PredictionSampleStore
+import github.rikacelery.v3.ml.PredictionEngine
 import github.rikacelery.v3.platform.*
 import github.rikacelery.v3.postprocessors.MoveProcessor
 import github.rikacelery.v3.utils.CdnSelectorProvider
 import github.rikacelery.v3.utils.PredictionStore
 import github.rikacelery.v3.utils.getOptionOrEnv
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.channels.Channel
 import org.apache.commons.cli.DefaultParser
 import org.apache.commons.cli.Options
@@ -27,7 +29,11 @@ class RecorderRuntime(
 ) {
     val bus = EventBus()
     val requests = RequestBus(bus, scope)
-    val preview = PreviewComponent(registry)
+    val preview = PreviewComponent(registry, config.tmpDir)
+    private val modelDir = File(config.configPath).absoluteFile.parentFile
+    private val sampleInterval = tuning.previewSampleInterval
+    private var sampling: Job? = null
+    private var previews: Job? = null
     val mse = MseStore()
     private val data = DataChannel().apply { installHook(mse) }
     private val readyFiles = Channel<FileReady>(Channel.UNLIMITED)
@@ -40,6 +46,7 @@ class RecorderRuntime(
         scope,
         selectors = cdnSelectors
     )
+    val history get() = predictions.history
     val metrics = MetricComponent(bus, scope, cdnSelectors)
     val processors = PostProcessorComponent(readyFiles, bus, scope)
     private val writer = WriterComponent(data, config.tmpDir, minOutputBytes = minOutputBytes,
@@ -49,6 +56,7 @@ class RecorderRuntime(
 
     suspend fun start() {
         check(requests.awaitSubscribed())
+        PredictionEngine.start(scope, modelDir)
         processors.start()
         for (component in actors) {
             component.start()
@@ -56,14 +64,47 @@ class RecorderRuntime(
             check(component.awaitSubscribed()) { "Startup failed: ${component.name}" }
         }
         predictions.start()
+        sampling = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val sessions = scheduler.snapshot()
+                history.sample(sessions.associate {
+                    val status = if (it.status == LiveState.LIVE) it.accessKind ?: it.status.name else it.status.name
+                    it.roomId to status
+                })
+                delay(60_000)
+            }
+        }
+        previews = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val sessions = scheduler.snapshot()
+                val targets = sessions.filter { it.status == LiveState.LIVE && it.accessKind in setOf(null, "public") }.map { it.roomId }.toSet()
+                if (targets.isNotEmpty()) {
+                    val rooms = try {
+                        requests.request<List<Room>>(GetRooms)
+                    } catch (e: RequestTimeoutException) {
+                        emptyList()
+                    }
+                    preview.collect(rooms.filter { it.armed && it.id in targets })
+                }
+                delay(sampleInterval)
+            }
+        }
     }
 
-    suspend fun stop() {
+    private val stopLock = Mutex()
+    private var stopped = false
+
+    suspend fun stop() = stopLock.withLock {
+        if (stopped) return@withLock
+        stopped = true
+        sampling?.cancelAndJoin()
+        previews?.cancelAndJoin()
         rooms.close()
         scheduler.close()
         writer.close()
         processors.close()
         metrics.stop()
+        PredictionEngine.stop()
         predictions.stop()
         registry.close()
     }
@@ -88,25 +129,27 @@ fun main(vararg args: String) = runBlocking {
     )
     val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     val registry = PlatformRegistry(ServiceLoader.load(PlatformAdapter::class.java))
-    PredictionSampleStore.configure(File(config.configPath).absoluteFile.parentFile)
     val runtime = RecorderRuntime(registry, config, scope)
     val processors = Bootstrap().processors(File(cli.getOptionOrEnv("post", "postprocessor.json")))
     runtime.processors.setProcessors(processors.ifEmpty { listOf(MoveProcessor(config.outputDir.path, "yyyy-MM-dd-HHmmss")) })
     runtime.start()
-    val server = HttpServerComponent(config, runtime).start()
-    val done = CompletableDeferred<Unit>()
+    val shutdown = CompletableDeferred<Unit>()
+    val finished = CompletableDeferred<Unit>()
+    val server = HttpServerComponent(config, runtime) { shutdown.complete(Unit) }.start()
     val hook = Thread {
-        runBlocking {
-            server.stop(1000, 5000)
-            try {
-                runtime.stop()
-                PredictionSampleStore.flush()
-            } finally {
-                scope.cancel()
-                done.complete(Unit)
-            }
-        }
+        shutdown.complete(Unit)
+        runBlocking { finished.await() }
     }
     Runtime.getRuntime().addShutdownHook(hook)
-    done.await()
+    try {
+        shutdown.await()
+    } finally {
+        try {
+            server.stop(1000, 5000)
+            runtime.stop()
+        } finally {
+            scope.cancel()
+            finished.complete(Unit)
+        }
+    }
 }

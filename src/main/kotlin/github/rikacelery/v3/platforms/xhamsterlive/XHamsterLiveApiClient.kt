@@ -36,7 +36,7 @@ internal fun throwBroadcast404(body: String): Nothing {
 }
 
 class XHamsterLiveApiClient(
-    private val hosts: XHamsterLiveHosts,
+    @Volatile private var hosts: XHamsterLiveHosts,
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
     private val baseUrlBuilder: (String) -> String = { host -> "https://$host" },
     private val thumbUrlBuilder: (String, Long, String) -> String = { host, ts, id ->
@@ -90,6 +90,23 @@ class XHamsterLiveApiClient(
             throw IllegalStateException(msg)
         }
         return response
+    }
+
+    fun updateHosts(next: XHamsterLiveHosts) {
+        hosts = next
+        failover.updateHosts(next.platformHosts)
+    }
+
+    suspend fun favoriteIds(account: XHamsterLiveAccount): List<Long> {
+        val response = withHostFallback { host ->
+            withRetry(3) {
+                ensure2xx(host, apiClient.get(apiUrl(host, "api/front/users/${account.userId}/favorites")) {
+                    header(HttpHeaders.Cookie, account.cookie)
+                })
+            }
+        }
+        val ids = Json.parseToJsonElement(response.bodyAsText()).jsonObject["modelIds"] as? JsonArray
+        return ids.orEmpty().mapNotNull { (it as? JsonPrimitive)?.longOrNull }
     }
 
     suspend fun fetchGuestWsToken(): String {

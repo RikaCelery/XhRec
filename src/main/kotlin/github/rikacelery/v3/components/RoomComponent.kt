@@ -5,6 +5,8 @@ import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.*
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import github.rikacelery.v3.utils.LogLevels
 import github.rikacelery.v3.utils.SensitiveStringRegistry
 
@@ -43,6 +45,12 @@ class RoomComponent(
     override suspend fun onStart(scope: CoroutineScope) {
         try {
             catalog = config.load()
+            for (id in registry.ids) {
+                val tools = registry[id] as? PlatformTools ?: continue
+                catalog.hosts[id.value]?.let(tools::updateHosts)
+            }
+            catalog.mask?.let { SensitiveStringRegistry.enabled = it }
+            catalog.logLevel?.let { requireNotNull(LogLevels.apply(it)) }
             catalog.rooms.filter { it.channel.key.platform in registry.ids }.forEach(::validate)
         } catch (e: Exception) {
             initialized.completeExceptionally(e)
@@ -72,6 +80,7 @@ class RoomComponent(
         val adapter = registry.require(room.channel.key.platform)
         require(room.settings.accounts.all { it.platform == adapter.id })
         adapter.validatePolicy(room.settings.accessPolicy)
+        adapter.validateSourceOptions(room.settings.sourceOptions)
     }
 
     private suspend fun persist(next: RoomCatalog) {
@@ -104,8 +113,13 @@ class RoomComponent(
                 val ref = requireNotNull(msg.ref) { "Channel resolution failed" }
                 val cmd = msg.request.command as AddRoom
                 require(ref.key.platform == cmd.platform)
+                if (cmd.favorite != null) {
+                    catalog.rooms.find { it.channel.key == ref.key }?.let {
+                        return@respond RoomAddedResponse(it.id, added = false)
+                    }
+                }
                 require(catalog.rooms.none { it.channel.key == ref.key }) { "Duplicate channel" }
-                val room = Room(catalog.nextId, ref, cmd.settings)
+                val room = Room(catalog.nextId, ref, cmd.settings, armed = cmd.armed)
                 validate(room)
                 val previous = catalog
                 val existed = config.exists()
@@ -121,7 +135,7 @@ class RoomComponent(
                 scheduler.update(room, null)
                 poll(room)
                 eventBus.publish(RoomAdded(room.id, room.name))
-                RoomAddedResponse(room.id)
+                RoomAddedResponse(room.id, name = room.name)
             }
             is Observed -> {
                 if (stopping) return
@@ -177,6 +191,10 @@ class RoomComponent(
         return when (cmd) {
             is AddRoom -> {
                 val adapter = registry.require(cmd.platform)
+                if (cmd.favorite != null) {
+                    tell(Resolved(env, cmd.favorite))
+                    return null
+                }
                 val job = workScope.launch {
                     val ref = try {
                         withTimeout(tuning.playlistFetchTimeout) { adapter.channels.resolve(cmd.name) }
@@ -202,6 +220,18 @@ class RoomComponent(
             is ActivateRecordingCmd -> change(cmd.roomId, activate = true) { it.copy(armed = true) }
             is DeactivateCmd -> change(cmd.roomId) { it.copy(armed = false) }
             is SetRoomSettings -> change(cmd.roomId) { it.copy(settings = cmd.settings) }
+            is SetRoomPolicyFlag -> change(cmd.roomId) { room ->
+                val flags = room.settings.accessPolicy + (cmd.key to JsonPrimitive(cmd.enabled))
+                room.copy(settings = room.settings.copy(accessPolicy = JsonObject(flags)))
+            }
+            is RestartRoom -> {
+                val room = room(cmd.roomId)
+                if (room.armed) {
+                    scheduler.update(room, observations[room.id], force = true, reason = EndReason.UserStop)
+                    poll(room, force = true)
+                    OkResponse
+                } else change(room.id, activate = true) { it.copy(armed = true) }
+            }
             is SetRoomQuality -> change(cmd.roomId) { it.copy(settings = it.settings.copy(quality = cmd.quality)) }
             is SetRoomSizeLimit -> change(cmd.roomId) { it.copy(settings = it.settings.copy(sizeLimitBytes = cmd.limitBytes)) }
             is SetRoomTimeLimit -> change(cmd.roomId) { it.copy(settings = it.settings.copy(timeLimit = cmd.limit)) }
@@ -225,11 +255,26 @@ class RoomComponent(
             GetPreconfiguringRoomIds -> scheduler.snapshot().filter { it.state == SchedulerState.Preparing }.map { it.roomId }
             GetMaskStatus -> ConfigResponse(SensitiveStringRegistry.enabled)
             ToggleMask -> {
-                SensitiveStringRegistry.enabled = !SensitiveStringRegistry.enabled
+                val mask = !SensitiveStringRegistry.enabled
+                persist(catalog.copy(mask = mask))
+                SensitiveStringRegistry.enabled = mask
                 ConfigResponse(SensitiveStringRegistry.enabled)
             }
             GetLogLevel -> ConfigResponse(LogLevels.currentOrDefault())
-            is SetLogLevel -> ConfigResponse(requireNotNull(LogLevels.apply(cmd.level)))
+            is SetLogLevel -> {
+                val level = requireNotNull(LogLevels.normalize(cmd.level))
+                requireNotNull(LogLevels.current())
+                persist(catalog.copy(logLevel = level))
+                ConfigResponse(requireNotNull(LogLevels.apply(level)))
+            }
+            is SetHosts -> {
+                val tools = registry.require(cmd.platform) as PlatformTools
+                val merged = JsonObject(tools.hosts() + cmd.hosts)
+                tools.validateHosts(merged)
+                persist(catalog.copy(hosts = catalog.hosts + (cmd.platform.value to merged)))
+                tools.updateHosts(merged)
+                OkResponse
+            }
             else -> null
         }
     }

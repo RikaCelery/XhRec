@@ -33,6 +33,8 @@ class XHamsterLiveEventSource(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : PlatformEventSource {
     private val failover = HostFailover(hosts.webSocketHosts)
+    fun updateHosts(next: XHamsterLiveHosts) = failover.updateHosts(next.webSocketHosts)
+
     private val seq = AtomicInteger(0)
 
     override fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation> = channelFlow {

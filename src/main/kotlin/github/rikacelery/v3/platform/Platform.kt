@@ -16,6 +16,9 @@ interface PlatformAdapter {
     fun validatePolicy(policy: JsonObject) {
         require(policy.isEmpty()) { "Unsupported access policy" }
     }
+    fun validateSourceOptions(options: JsonObject) {
+        require(options.isEmpty()) { "Unsupported source options" }
+    }
     val events: PlatformEventSource? get() = null
 }
 fun interface PreviewProvider { suspend fun snapshot(channel: ChannelKey): ByteArray? }
@@ -43,7 +46,8 @@ sealed interface AccessDecision {
 fun interface AccessPlanner { suspend fun plan(request: AccessRequest): AccessDecision }
 interface GrantExecutor { suspend fun joinFree(request: AccessRequest): GrantRef? }
 
-data class SourceRequest(val channel: ChannelKey, val quality: String, val grant: GrantRef? = null, val observation: BroadcastObservation? = null) {
+data class SourceRequest(val channel: ChannelKey, val quality: String, val grant: GrantRef? = null, val observation: BroadcastObservation? = null,
+    val options: JsonObject = JsonObject(emptyMap())) {
     init {
         require(grant == null || grant.episode.channel == channel)
         require(observation == null || observation.channel == channel)

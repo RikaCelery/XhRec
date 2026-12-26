@@ -25,7 +25,12 @@ import java.io.File
 import java.security.KeyStore
 import kotlin.time.Duration.Companion.seconds
 
-class HttpServerComponent(private val config: SystemConfig, private val runtime: RecorderRuntime) {
+class HttpServerComponent(
+    private val config: SystemConfig,
+    private val runtime: RecorderRuntime,
+    private val onStopped: () -> Unit = {}
+) {
+    private val stopping = java.util.concurrent.atomic.AtomicBoolean()
     private val port = config.port
     private val tls = config.tls
     private val apiToken = config.apiToken
@@ -88,7 +93,9 @@ class HttpServerComponent(private val config: SystemConfig, private val runtime:
             install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
             if (apiToken.isNotBlank()) {
                 intercept(ApplicationCallPipeline.Plugins) {
-                    val token = call.request.headers[HttpHeaders.Authorization]?.removePrefix("Bearer ")
+                    if (call.request.httpMethod == HttpMethod.Get && call.request.path() in setOf("/", "/favicon.ico")) return@intercept
+                    val token = call.request.headers[HttpHeaders.Authorization]
+                        ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(7)?.trim()
                         ?: call.request.queryParameters["token"]
                     if (token != apiToken) {
                         call.respond(HttpStatusCode.Unauthorized)
@@ -98,51 +105,16 @@ class HttpServerComponent(private val config: SystemConfig, private val runtime:
                 }
             }
             routing {
-                get("/") { call.respondText("XhRec • /platforms /list /status /metrics /diagnose") }
+                dashboardRoutes(runtime)
+                roomControlRoutes(runtime, legacy = true)
+                route("/api/v2") { roomControlRoutes(runtime, legacy = false) }
+                toolsRoutes(runtime)
+                historyRoutes(runtime)
+                get("/favicon.ico") { call.respond(HttpStatusCode.NoContent) }
                 get("/platforms") { call.respond(runtime.registry.ids.map { it.value }.sorted()) }
-                get("/list") { call.respond(requestBus.request<List<Room>>(GetRooms)) }
-                get("/status") { call.respond(requestBus.request<List<RoomSession>>(GetSessions)) }
-                get("/dashboard") {
-                    call.respond(buildJsonObject {
-                        put("rooms", Json.encodeToJsonElement(requestBus.request<List<Room>>(GetRooms)))
-                        put("sessions", Json.encodeToJsonElement(runtime.scheduler.snapshot()))
-                    })
-                }
                 get("/metrics") { call.respondText(runtime.metrics.prometheusText()) }
-                get("/add") {
-                    call.command {
-                        val platform = PlatformId(parameter("platform"))
-                        val name = parameter("name")
-                        val result = requestBus.request<RoomAddedResponse>(AddRoom(platform, name))
-                        if (request.queryParameters["active"] == "true") {
-                            requestBus.request<OkResponse>(ActivateRecordingCmd(result.roomId))
-                        }
-                        result.roomId.toString()
-                    }
-                }
-                get("/activate") { call.command { execute(ActivateRecordingCmd(roomId())) } }
-                get("/deactivate") { call.command { execute(DeactivateCmd(roomId())) } }
-                get("/remove") { call.command { execute(RemoveRoom(roomId())) } }
-                get("/break") { call.command { execute(BreakCmd(roomId())) } }
-                get("/restart") { call.command { execute(RefreshRoomCmd(roomId())) } }
-                get("/quality") { call.command { execute(SetRoomQuality(roomId(), parameter("q"))) } }
-                get("/limit") { call.command {
-                    val time = parameter("seconds").toLong()
-                    execute(SetRoomTimeLimit(roomId(), if (time == 0L) kotlin.time.Duration.INFINITE else time.seconds))
-                } }
-                get("/sizelimit") { call.command {
-                    execute(SetRoomSizeLimit(roomId(), SizeStrSerializer.parseSizeString(parameter("size"))))
-                } }
-                post("/settings") {
-                    call.command { execute(SetRoomSettings(roomId(), receive<RoomSettings>())) }
-                }
-                get("/preview/latest") {
-                    val id = call.request.queryParameters["id"]?.toLongOrNull()
-                    val room = requestBus.request<List<Room>>(GetRooms).find { it.id == id }
-                    val bytes = room?.let { runtime.preview.snapshot(it) }
-                    if (bytes == null) call.respond(HttpStatusCode.NotFound)
-                    else call.respondBytes(bytes, ContentType.Image.JPEG)
-                }
+                get("/graceful-stop") { shutdown(call, disarm = false) }
+                get("/stop-server") { shutdown(call, disarm = true) }
                 get("/diagnose") {
                     val actor = call.request.queryParameters["actor"]
                     if (actor.isNullOrBlank()) {
@@ -279,23 +251,27 @@ class HttpServerComponent(private val config: SystemConfig, private val runtime:
         }
     }
 
-    private fun ApplicationCall.parameter(name: String) = requireNotNull(request.queryParameters[name])
-    private fun ApplicationCall.roomId() = parameter("id").toLong()
-
-    private suspend fun execute(request: Request): String {
-        requestBus.request<OkResponse>(request)
-        return "OK"
-    }
-
-    private suspend fun ApplicationCall.command(action: suspend ApplicationCall.() -> String) {
-        try {
-            respondText(action())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: RequestErrorException) {
-            respondText(e.message.orEmpty(), status = HttpStatusCode.BadRequest)
-        } catch (e: IllegalArgumentException) {
-            respond(HttpStatusCode.BadRequest)
+    private suspend fun shutdown(call: ApplicationCall, disarm: Boolean) {
+        if (!stopping.compareAndSet(false, true)) {
+            call.respondText("Already shutting down...", status = HttpStatusCode.NotAcceptable)
+            return
+        }
+        // Finish draining even if the status tab closes or the OS hook fires concurrently.
+        withContext(NonCancellable) {
+            try {
+                if (disarm) {
+                    for (session in runtime.scheduler.snapshot().filter { it.state == SchedulerState.Recording }) {
+                        requestBus.request<OkResponse>(DeactivateCmd(session.roomId))
+                    }
+                }
+            } finally {
+                try {
+                    runtime.stop()
+                    call.respondText("Stopping server...\nPost-processing drained.\nOK\n")
+                } finally {
+                    onStopped()
+                }
+            }
         }
     }
 }

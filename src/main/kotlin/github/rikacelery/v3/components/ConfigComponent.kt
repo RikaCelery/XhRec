@@ -12,7 +12,11 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 @Serializable
-data class RoomCatalog(val version: Int = 2, val nextId: Long = 1, val rooms: List<Room> = emptyList())
+data class RoomCatalog(val version: Int = 2, val nextId: Long = 1, val rooms: List<Room> = emptyList(),
+    val mask: Boolean? = null,
+    val logLevel: String? = null,
+    val hosts: Map<String, kotlinx.serialization.json.JsonObject> = emptyMap()
+)
 
 /** A single owner commits the room list and allocator together, including after removals. */
 open class ConfigComponent(private val file: File) {

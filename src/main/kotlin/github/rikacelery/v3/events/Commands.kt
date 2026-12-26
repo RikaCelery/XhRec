@@ -32,11 +32,16 @@ data class SetRoomSizeLimit(val roomId: Long, val limitBytes: Long) : Request {
 data class AddRoom(
     val platform: github.rikacelery.v3.platform.PlatformId,
     val name: String,
-    val settings: github.rikacelery.v3.data.RoomSettings = github.rikacelery.v3.data.RoomSettings()
+    val settings: github.rikacelery.v3.data.RoomSettings = github.rikacelery.v3.data.RoomSettings(),
+    val favorite: github.rikacelery.v3.platform.ChannelRef? = null,
+    val armed: Boolean = false
 ) : Request
-data class RoomAddedResponse(val roomId: Long) : Response
+data class RoomAddedResponse(val roomId: Long, val added: Boolean = true, val name: String = "") : Response
+data class RestartRoom(val roomId: Long) : Request
+data class SetRoomPolicyFlag(val roomId: Long, val key: String, val enabled: Boolean) : Request
 data class RemoveRoom(val roomId: Long) : Request
 data class SetRoomSettings(val roomId: Long, val settings: github.rikacelery.v3.data.RoomSettings) : Request
+data class SetHosts(val platform: github.rikacelery.v3.platform.PlatformId, val hosts: kotlinx.serialization.json.JsonObject) : Request
 data object GetMaskStatus : Request
 data object ToggleMask : Request
 data object GetLogLevel : Request

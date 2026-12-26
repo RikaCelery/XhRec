@@ -17,7 +17,8 @@ data class RoomSession(
     val status: LiveState,
     val quality: String,
     val precision: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val accessKind: String? = null
 )
 
 private data class Intent(val room: Room, val observation: BroadcastObservation?, val force: Boolean, val reactivate: Boolean, val reason: EndReason)
@@ -85,7 +86,7 @@ class SchedulerComponent(
     private fun state(entry: Entry, state: SchedulerState, error: String? = null) {
         val room = entry.room
         val status = entry.observation?.state ?: LiveState.UNKNOWN
-        views[room.id] = RoomSession(room.id, state, status, room.settings.quality, entry.precision, error)
+        views[room.id] = RoomSession(room.id, state, status, room.settings.quality, entry.precision, error, entry.observation?.accessKind)
         RoomStateRegistry.update(room.id) {
             platform = room.channel.key.platform.value
             this.status = status.name
@@ -127,7 +128,7 @@ class SchedulerComponent(
                 val source = withTimeout(tuning.playlistFetchTimeout) {
                     val adapter = registry.require(room.channel.key.platform)
                     val grant = authorize(adapter, room, observation, settingsVersion, observationVersion)
-                    val request = SourceRequest(room.channel.key, room.settings.quality, grant, observation)
+                    val request = SourceRequest(room.channel.key, room.settings.quality, grant, observation, room.settings.sourceOptions)
                     when (val result = adapter.media.resolve(request)) {
                         is SourceResult.Available -> {
                             resolved = result.source

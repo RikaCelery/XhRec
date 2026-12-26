@@ -65,6 +65,38 @@ class XHamsterLiveAdapterTest {
     ) = XHamsterLiveAdapter(config = config, httpClientProvider = mockProvider(handler))
 
     @Test
+    fun `favorites use selected account and updated host without leaking cookies into name lookup`() = runTest {
+        val account = XHamsterLiveAccount("local", 42, "alice", "private-cookie")
+        val provider = mockProvider { request ->
+            assertEquals("new.example", request.url.host)
+            when (request.url.encodedPath) {
+                "/api/front/users/42/favorites" -> {
+                    assertEquals(account.cookie, request.headers[HttpHeaders.Cookie])
+                    jsonResponse("""{"modelIds":[17,17]}""")
+                }
+                "/api/front/v2/models/17/cam" -> {
+                    assertNull(request.headers[HttpHeaders.Cookie])
+                    jsonResponse("""{"user":{"user":{"username":"room"}}}""")
+                }
+                else -> error("Unexpected path")
+            }
+        }
+        val adapter = XHamsterLiveAdapter(XHamsterLiveConfig(accounts = listOf(account)), provider)
+        try {
+            adapter.updateHosts(buildJsonObject {
+                put("platformHosts", kotlinx.serialization.json.JsonArray(listOf(
+                    kotlinx.serialization.json.JsonPrimitive("new.example")
+                )))
+            })
+            assertEquals(emptyList(), adapter.favoriteIds(listOf(4L)))
+            assertEquals(listOf(17L), adapter.favoriteIds(listOf(42L)))
+            assertEquals("room", adapter.favoriteName(17))
+        } finally {
+            adapter.close()
+        }
+    }
+
+    @Test
     fun `ServiceLoader discovers XHamsterLiveAdapter`() {
         val loaded = ServiceLoader.load(PlatformAdapter::class.java).toList()
         assertTrue(loaded.any { it.id == XHAMSTERLIVE_PLATFORM_ID && it is XHamsterLiveAdapter })
