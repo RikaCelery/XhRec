@@ -3,10 +3,10 @@ package github.rikacelery.v3.platforms.chaturbate
 import github.rikacelery.v3.platform.*
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HttpClientProvider
-import io.ktor.client.call.body
 import io.ktor.client.request.get
 import io.ktor.client.request.header
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.utils.io.toByteArray
 import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 
@@ -43,12 +43,17 @@ class ChaturbateSegmentedDriver(
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
     private val clientKey: String = "cb_${timeline.episode.channel.nativeId}",
     private val referer: String? = null,
-    private val origin: String? = null
+    private val origin: String? = null,
+    private val cookieJarKey: String = CHATURBATE_ANONYMOUS_COOKIE_JAR
 ) : SegmentedDriver {
     private val playlistKey = "${clientKey}_m3u8"
     private val segmentKey = "${clientKey}_seg"
-    private val playlistClient by lazy { httpClientProvider.proxied(playlistKey, expectSuccess = false) }
-    private val segmentClient by lazy { httpClientProvider.proxied(segmentKey, expectSuccess = false) }
+    private val playlistClient by lazy {
+        httpClientProvider.impersonated(playlistKey, expectSuccess = false, cookieJarKey = cookieJarKey)
+    }
+    private val segmentClient by lazy {
+        httpClientProvider.impersonated(segmentKey, expectSuccess = false, cookieJarKey = cookieJarKey)
+    }
     private var prefetched: MediaWindow? = initialWindow
     private var lastMaxSeq: Long? = initialWindow?.units?.mapNotNull { it.position?.value?.toLongOrNull() }?.maxOrNull()
 
@@ -71,7 +76,7 @@ class ChaturbateSegmentedDriver(
             throw DriverError.Temporary("playlist fetch failed: ${e.javaClass.simpleName}")
         }
         val text = when (val status = response.status.value) {
-            in 200..299 -> response.bodyAsText()
+            in 200..299 -> response.bodyAsChannel().toByteArray().decodeToString()
             401, 403, 404, 410 -> throw DriverError.Expired("playlist HTTP $status")
             else -> throw DriverError.Temporary("playlist HTTP $status")
         }
@@ -98,7 +103,7 @@ class ChaturbateSegmentedDriver(
             throw DriverError.Temporary("segment fetch failed: ${e.javaClass.simpleName}")
         }
         return when (val status = response.status.value) {
-            in 200..299 -> response.body<ByteArray>()
+            in 200..299 -> response.bodyAsChannel().toByteArray()
             401, 403 -> throw DriverError.Expired("segment HTTP $status")
             404, 410 -> throw DriverError.PermanentUnit("segment HTTP $status")
             else -> throw DriverError.Temporary("segment HTTP $status")
@@ -132,11 +137,12 @@ class ChaturbateMediaSourceResolver(
 ) : MediaSourceResolver {
     override suspend fun resolve(request: SourceRequest): SourceResult {
         val slug = request.channel.nativeId
-        val origin = apiClient.originForCurrentHost()
+        val cookieJarKey = chaturbateCookieJarKey(request.grant?.account)
+        val origin = apiClient.mediaOrigin()
         val referer = "$origin/"
         val cached = contextLookup(request.grant)
         val ctx = cached?.second ?: try {
-            apiClient.fetchRoomContext(slug, cached?.first.orEmpty())
+            apiClient.fetchRoomContext(slug, cached?.first.orEmpty(), cookieJarKey)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -149,7 +155,11 @@ class ChaturbateMediaSourceResolver(
             return SourceResult.Unavailable("no hls_source (status=${ctx.roomStatus})")
         }
 
-        val probeClient = httpClientProvider.proxied("cb_m3u8_$slug", expectSuccess = false)
+        val probeClient = httpClientProvider.impersonated(
+            "cb_m3u8_$slug",
+            expectSuccess = false,
+            cookieJarKey = cookieJarKey
+        )
         val cmafUrl = if (ctx.cmafEdge) ChaturbateHls.cmafFallbackUrl(ctx.hlsSource) else null
         var entryUrl = cmafUrl ?: ctx.hlsSource
         var entryRes = try {
@@ -164,7 +174,17 @@ class ChaturbateMediaSourceResolver(
             return SourceResult.Unavailable("playlist fetch failed: ${e.javaClass.simpleName}")
         }
         if (entryRes.status.value !in 200..299 && cmafUrl != null && entryUrl != ctx.hlsSource) {
-            entryUrl = ctx.hlsSource
+            // The master token is single-use. The failed CMAF probe already burned the first
+            // source's token, so ask the page for a new hls_source instead of retrying the old
+            // URL with the same token.
+            val refreshed = try {
+                apiClient.fetchRoomContext(slug, cached?.first.orEmpty(), cookieJarKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            entryUrl = refreshed?.hlsSource?.takeIf { it.isNotBlank() } ?: ctx.hlsSource
             entryRes = try {
                 probeClient.get(entryUrl) {
                     header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
@@ -181,7 +201,7 @@ class ChaturbateMediaSourceResolver(
             return SourceResult.Unavailable("playlist probe HTTP ${entryRes.status.value}")
         }
 
-        val entryText = entryRes.bodyAsText()
+        val entryText = entryRes.bodyAsChannel().toByteArray().decodeToString()
         val variantUrl: String
         val variantName: String
         val initialParsed: ChaturbateMediaPlaylist
@@ -205,7 +225,7 @@ class ChaturbateMediaSourceResolver(
             if (mediaRes.status.value !in 200..299) {
                 return SourceResult.Unavailable("variant probe HTTP ${mediaRes.status.value}")
             }
-            initialParsed = ChaturbateHls.parseMedia(mediaRes.bodyAsText(), variantUrl)
+            initialParsed = ChaturbateHls.parseMedia(mediaRes.bodyAsChannel().toByteArray().decodeToString(), variantUrl)
         } else {
             variantUrl = entryUrl
             variantName = "default"
@@ -223,7 +243,8 @@ class ChaturbateMediaSourceResolver(
             httpClientProvider = httpClientProvider,
             clientKey = "cb_$slug",
             referer = referer,
-            origin = origin
+            origin = origin,
+            cookieJarKey = cookieJarKey
         )
         return SourceResult.Available(
             MediaSource(

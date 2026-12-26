@@ -28,7 +28,12 @@ dependencies {
     implementation("io.ktor:ktor-server-content-negotiation-jvm:3.5.2")
 
     implementation("io.ktor:ktor-client-core-jvm:3.5.2")
-    implementation("io.ktor:ktor-client-okhttp-jvm:3.5.2")
+    implementation("io.ktor:ktor-client-okhttp-jvm:3.5.2") {
+        // impersonator-okhttp bundles a patched okhttp3 fork; the official JAR would shadow it.
+        exclude(group = "com.squareup.okhttp3")
+    }
+    // Browser TLS/JA3/JA4 + HTTP/2 SETTINGS impersonation.
+    implementation("com.github.zhkl0228:impersonator-okhttp:1.12.0")
     implementation("io.ktor:ktor-client-logging:3.5.2")
     implementation("io.ktor:ktor-client-websockets:3.5.2")
     implementation("io.ktor:ktor-client-content-negotiation-jvm:3.5.2")

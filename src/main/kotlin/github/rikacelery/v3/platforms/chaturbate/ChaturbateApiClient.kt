@@ -4,16 +4,17 @@ import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HostFailover
 import github.rikacelery.v3.utils.HttpClientProvider
-import io.ktor.client.call.body
+import io.ktor.client.HttpClient
 import io.ktor.client.request.*
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
-import io.ktor.http.contentType
+import io.ktor.http.content.TextContent
 import io.ktor.http.formUrlEncode
+import io.ktor.utils.io.toByteArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -57,8 +58,16 @@ class ChaturbateApiClient(
     private val failover = HostFailover(hosts.platformHosts)
     private val apiKey = "${clientKeyPrefix}_api"
     private val thumbKey = "${clientKeyPrefix}_thumb"
-    private val apiClient by lazy { httpClientProvider.proxied(apiKey, http1 = true, expectSuccess = false) }
-    private val thumbClient by lazy { httpClientProvider.direct(thumbKey, expectSuccess = false) }
+    private val thumbClient by lazy {
+        httpClientProvider.impersonated(
+            thumbKey,
+            expectSuccess = false,
+            cookieJarKey = CHATURBATE_ANONYMOUS_COOKIE_JAR
+        )
+    }
+
+    private fun apiClient(cookieJarKey: String): HttpClient =
+        httpClientProvider.impersonated(apiKey, expectSuccess = false, cookieJarKey = cookieJarKey)
 
     private val bulkMutex = Mutex()
     @Volatile private var cachedSnapshot: Map<String, ChaturbateOnlineRoom>? = null
@@ -74,6 +83,12 @@ class ChaturbateApiClient(
         val host = failover.currentHost() ?: ChaturbateHosts.DEFAULT_PLATFORM_HOSTS.first()
         return baseUrlBuilder(host).trimEnd('/')
     }
+
+    /**
+     * The public site origin a browser player uses for mmcdn. StreaMonitor always sends this
+     * origin/referer for playlists and segments, even after the API host failed over to en.*.
+     */
+    fun mediaOrigin(): String = baseUrlBuilder(hosts.platformHosts.first()).trimEnd('/')
 
     private fun apiUrl(host: String, path: String): String =
         baseUrlBuilder(host.trim().trimEnd('/')).trimEnd('/') + "/" + path.trimStart('/')
@@ -104,8 +119,9 @@ class ChaturbateApiClient(
         checkCooldown()
         val host = failover.currentHost() ?: return@withLock null
         val url = apiUrl(host, "affiliates/api/onlinerooms/?format=json&wm=$affiliateWm")
+        val client = apiClient(CHATURBATE_ANONYMOUS_COOKIE_JAR)
         val response = try {
-            apiClient.get(url) {
+            client.get(url) {
                 header(HttpHeaders.Accept, ContentType.Application.Json.toString())
                 header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
             }
@@ -116,7 +132,7 @@ class ChaturbateApiClient(
             return@withLock null
         }
         val status = response.status.value
-        val body = response.bodyAsText()
+        val body = response.bodyAsChannel().toByteArray().decodeToString()
         if (isCloudflareOrRateLimit(status, response.headers, body)) {
             recordRateLimit("chaturbate onlinerooms blocked (HTTP $status)", status)
         }
@@ -142,26 +158,43 @@ class ChaturbateApiClient(
         return@withLock map
     }
 
-    suspend fun fetchRoomContext(slug: String, cookie: String = ""): ChaturbateRoomContext {
+    suspend fun fetchRoomContext(
+        slug: String,
+        cookie: String = "",
+        cookieJarKey: String = CHATURBATE_ANONYMOUS_COOKIE_JAR
+    ): ChaturbateRoomContext {
         checkCooldown()
         var lastErr: Throwable? = null
         val tried = HashSet<String>()
+        val client = apiClient(cookieJarKey)
+        val cookieHeader = if (cookie.isNotEmpty()) {
+            var seeded = false
+            for (host in hosts.platformHosts) {
+                if (httpClientProvider.seedImpersonatedCookies(
+                        cookieJarKey,
+                        baseUrlBuilder(host).trimEnd('/') + "/",
+                        cookie
+                    )
+                ) seeded = true
+            }
+            if (seeded) "" else cookie
+        } else cookie
         repeat(failover.hosts.size.coerceAtLeast(1)) {
             val host = failover.currentHost() ?: throw IllegalStateException("no chaturbate host configured")
             if (!tried.add(host)) return@repeat
             val referer = apiUrl(host, "$slug/")
             try {
                 val result = if (cookie.isBlank()) {
-                    val ajax = fetchEdgeHlsAjax(host, slug, cookie, referer)
-                    ajax ?: fetchContextPrimary(host, slug, cookie, referer)
+                    val ajax = fetchEdgeHlsAjax(client, host, slug, cookieHeader, referer)
+                    ajax ?: fetchContextPrimary(client, host, slug, cookieHeader, referer)
                 } else {
-                    val primary = fetchContextPrimary(host, slug, cookie, referer)
+                    val primary = fetchContextPrimary(client, host, slug, cookieHeader, referer)
                     if (primary != null) {
                         if (ChaturbateStatus.isPublic(primary.roomStatus) && primary.hlsSource.isBlank()) {
-                            fetchEdgeHlsAjax(host, slug, cookie, referer) ?: primary
+                            fetchEdgeHlsAjax(client, host, slug, cookieHeader, referer) ?: primary
                         } else primary
                     } else {
-                        fetchEdgeHlsAjax(host, slug, cookie, referer)
+                        fetchEdgeHlsAjax(client, host, slug, cookieHeader, referer)
                     }
                 }
                 if (result != null) {
@@ -186,19 +219,20 @@ class ChaturbateApiClient(
     }
 
     private suspend fun fetchContextPrimary(
+        client: HttpClient,
         host: String,
         slug: String,
-        cookie: String,
+        cookieHeader: String,
         referer: String
     ): ChaturbateRoomContext? {
-        val res = apiClient.get(apiUrl(host, "api/chatvideocontext/$slug/")) {
+        val res = client.get(apiUrl(host, "api/chatvideocontext/$slug/")) {
             header(HttpHeaders.Accept, ContentType.Application.Json.toString())
             header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
             header(HttpHeaders.Referrer, referer)
-            if (cookie.isNotEmpty()) header("Cookie", cookie)
+            if (cookieHeader.isNotEmpty()) header("Cookie", cookieHeader)
         }
         val status = res.status.value
-        val body = res.bodyAsText()
+        val body = res.bodyAsChannel().toByteArray().decodeToString()
         if (status == HttpStatusCode.NotFound.value && res.headers["cf-mitigated"] == null) {
             throw ModelNotFoundException("Model not found: $slug")
         }
@@ -219,13 +253,14 @@ class ChaturbateApiClient(
     }
 
     private suspend fun fetchEdgeHlsAjax(
+        client: HttpClient,
         host: String,
         slug: String,
-        cookie: String,
+        cookieHeader: String,
         referer: String
     ): ChaturbateRoomContext? {
         val origin = baseUrlBuilder(host.trim().trimEnd('/')).trimEnd('/')
-        val response = apiClient.post(apiUrl(host, "get_edge_hls_url_ajax/")) {
+        val response = client.post(apiUrl(host, "get_edge_hls_url_ajax/")) {
             header(HttpHeaders.Origin, origin)
             header(HttpHeaders.Referrer, referer)
             header("X-Requested-With", "XMLHttpRequest")
@@ -233,15 +268,17 @@ class ChaturbateApiClient(
             header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9")
             header(HttpHeaders.CacheControl, "no-cache")
             header(HttpHeaders.Pragma, "no-cache")
-            if (cookie.isNotEmpty()) header("Cookie", cookie)
-            contentType(ContentType.Application.FormUrlEncoded)
-            setBody(Parameters.build {
-                append("room_slug", slug)
-                append("bandwidth", "high")
-            }.formUrlEncode())
+            if (cookieHeader.isNotEmpty()) header("Cookie", cookieHeader)
+            setBody(TextContent(
+                Parameters.build {
+                    append("room_slug", slug)
+                    append("bandwidth", "high")
+                }.formUrlEncode(),
+                ContentType.Application.FormUrlEncoded
+            ))
         }
         val status = response.status.value
-        val body = response.bodyAsText()
+        val body = response.bodyAsChannel().toByteArray().decodeToString()
         if (status == HttpStatusCode.NotFound.value && response.headers["cf-mitigated"] == null) {
             throw ModelNotFoundException("Model not found: $slug")
         }
@@ -270,7 +307,7 @@ class ChaturbateApiClient(
             header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
         }
         if (response.status.value !in 200..299) return null
-        return response.body<ByteArray>().takeIf { it.isNotEmpty() }
+        return response.bodyAsChannel().toByteArray().takeIf { it.isNotEmpty() }
     }
 
     fun close() {

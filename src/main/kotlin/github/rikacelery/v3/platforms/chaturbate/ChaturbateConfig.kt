@@ -8,6 +8,12 @@ import java.io.File
 
 val CHATURBATE_PLATFORM_ID = PlatformId("chaturbate")
 
+internal const val CHATURBATE_ANONYMOUS_COOKIE_JAR = "chaturbate:anonymous"
+
+/** Cookies belong to one site user or one logged-in account, never to the whole process. */
+internal fun chaturbateCookieJarKey(account: AccountRef?): String =
+    if (account == null) CHATURBATE_ANONYMOUS_COOKIE_JAR else "chaturbate:account:${account.id}"
+
 data class ChaturbateHosts(
     val platformHosts: List<String> = DEFAULT_PLATFORM_HOSTS,
     val thumbHost: String = DEFAULT_THUMB_HOST

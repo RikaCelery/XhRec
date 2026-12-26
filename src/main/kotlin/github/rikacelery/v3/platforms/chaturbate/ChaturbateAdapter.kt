@@ -150,7 +150,11 @@ class ChaturbateAdapter(
         for (ref in request.accounts) {
             val account = accountsByRef[ref] ?: continue
             val ctx = runCatching {
-                apiClient.fetchRoomContext(request.channel.nativeId, account.cookie)
+                apiClient.fetchRoomContext(
+                    request.channel.nativeId,
+                    account.cookie,
+                    chaturbateCookieJarKey(ref)
+                )
             }.getOrNull() ?: continue
             if (ctx.hlsSource.isNotBlank()) {
                 val grant = GrantRef(request.episode, ref)

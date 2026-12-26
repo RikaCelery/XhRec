@@ -737,4 +737,89 @@ class ChaturbateAdapterTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `account and anonymous contexts use and seed distinct cookie jars`() = runTest {
+        val jarKeys = Collections.synchronizedList(mutableListOf<String>())
+        val seeds = Collections.synchronizedList(mutableListOf<Triple<String, String, String>>())
+        val cookieHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        val client = HttpClient(MockEngine { request ->
+            when {
+                request.url.encodedPath.endsWith("/get_edge_hls_url_ajax/") ->
+                    jsonResponse("""{"room_status":"public","url":"https://edge.example/pub.m3u8"}""")
+                request.url.encodedPath.endsWith("/api/chatvideocontext/alice/") -> {
+                    cookieHeaders.add(request.headers["Cookie"])
+                    jsonResponse("""{"room_status":"public","hls_source":"https://edge.example/account.m3u8"}""")
+                }
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }) { expectSuccess = false }
+        val provider = object : HttpClientProvider {
+            override fun direct(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
+            override fun proxied(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
+            override fun impersonated(key: String, expectSuccess: Boolean, cookieJarKey: String): HttpClient {
+                jarKeys.add(cookieJarKey)
+                return client
+            }
+            override suspend fun seedImpersonatedCookies(
+                cookieJarKey: String,
+                url: String,
+                cookieHeader: String
+            ): Boolean {
+                seeds.add(Triple(cookieJarKey, url, cookieHeader))
+                return true
+            }
+        }
+        val api = ChaturbateApiClient(ChaturbateHosts.DEFAULT, httpClientProvider = provider)
+        val accountKey = chaturbateCookieJarKey(AccountRef(CHATURBATE_PLATFORM_ID, "main"))
+        try {
+            api.fetchRoomContext("alice", "sessionid=secret-cb-cookie", accountKey)
+            assertTrue(seeds.any { it.first == accountKey && it.third == "sessionid=secret-cb-cookie" })
+            assertTrue(jarKeys.contains(accountKey))
+            assertTrue(cookieHeaders.all { it == null }, "a seeded cookie must not also be sent as a raw Cookie header")
+
+            api.fetchRoomContext("alice")
+            assertTrue(jarKeys.contains(CHATURBATE_ANONYMOUS_COOKIE_JAR))
+            assertNotEquals(accountKey, CHATURBATE_ANONYMOUS_COOKIE_JAR)
+        } finally {
+            api.close()
+        }
+    }
+
+    @Test
+    fun `CMAF fallback gets a fresh token instead of reusing the burned one`() = runTest {
+        val ajax = AtomicInteger(0)
+        val probed = Collections.synchronizedList(mutableListOf<String>())
+        val a = adapter { req ->
+            val path = req.url.encodedPath
+            when {
+                path.endsWith("/get_edge_hls_url_ajax/") -> {
+                    val token = "t${ajax.incrementAndGet()}"
+                    jsonResponse("""{"room_status":"public","url":"https://edge.example/live-edge/amlst:cb/playlist.m3u8?token=$token","cmaf_edge":true}""")
+                }
+                path.endsWith("/live-c-fhls/amlst:cb/playlist_sfm4s.m3u8") -> {
+                    probed.add(req.url.toString())
+                    respond("", HttpStatusCode.NotFound)
+                }
+                path.endsWith("/live-edge/amlst:cb/playlist.m3u8") -> {
+                    probed.add(req.url.toString())
+                    respond("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg_1.ts\n", HttpStatusCode.OK)
+                }
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ch = ChannelKey(CHATURBATE_PLATFORM_ID, "cb")
+        val result = assertIs<SourceResult.Available>(a.media.resolve(SourceRequest(ch, "highest")))
+        assertEquals("ts", result.source.extension)
+        assertEquals(
+            listOf(
+                "https://edge.example/live-c-fhls/amlst:cb/playlist_sfm4s.m3u8?token=t1",
+                "https://edge.example/live-edge/amlst:cb/playlist.m3u8?token=t2"
+            ),
+            probed
+        )
+        assertEquals(2, ajax.get())
+        (result.source.driver as SegmentedDriver).close()
+        a.close()
+    }
 }
