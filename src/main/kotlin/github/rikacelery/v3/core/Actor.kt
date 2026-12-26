@@ -26,6 +26,9 @@ abstract class Actor<T : Any>(
         parentScope + SupervisorJob() + CoroutineName(name) + CoroutineExceptionHandler { context, throwable ->
             logger.error("Unhandled exception {}",context[CoroutineName.Key], throwable)
         }
+    private val subscriptionJob = SupervisorJob(scope.coroutineContext[Job])
+    private val subscriptionScope = CoroutineScope(scope.coroutineContext + subscriptionJob)
+    private var loopJob: Job? = null
     /** Component-level async scope: FSM entries derive their Timer / launch helpers from here */
     internal val ioScope =
         parentScope + SupervisorJob() + CoroutineName("$name-io") + CoroutineExceptionHandler { context, throwable ->
@@ -67,12 +70,21 @@ abstract class Actor<T : Any>(
         return withTimeoutOrNull(timeout) { subscriptionsReady.await() } != null
     }
 
+    protected suspend fun cancelSubscriptions() {
+        subscriptionJob.cancelAndJoin()
+    }
+
+    protected suspend fun closeAndJoinMailbox() {
+        mailbox.close()
+        loopJob?.join()
+    }
+
     fun start() {
         check(!started) { "$name already started" }
         started = true
         Diagnostics.register(this)
 
-        scope.launch {
+        loopJob = scope.launch {
             onStart(scope)
             startCompleted.set(true)
             signalSubscriptionsReady()
@@ -137,7 +149,7 @@ abstract class Actor<T : Any>(
     protected suspend fun <E : Any> subscribe(kClass: KClass<E>) {
         subscriptionsRegistered.incrementAndGet()
         eventBus.subscribe(
-            scope = scope,
+            scope = subscriptionScope,
             eventType = kClass,
             onAttached = {
                 subscriptionsAttached.incrementAndGet()

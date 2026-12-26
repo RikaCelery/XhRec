@@ -53,7 +53,8 @@ data class RoomMetrics(
 
 class MetricComponent(
     eventBus: EventBus,
-    parentScope: CoroutineScope
+    parentScope: CoroutineScope,
+    private val cdnSelectors: List<CdnSelector> = emptyList()
 ) : Actor<MetricMsg>("MetricComponent", eventBus, parentScope) {
 
     private val metrics = ConcurrentHashMap<Long, RoomMetrics>()
@@ -67,7 +68,7 @@ class MetricComponent(
      * two, which is what makes "recording but not downloading" alertable instead of something that
      * also fires for every offline room.
      */
-    private val recording = ConcurrentHashMap.newKeySet<Long>()
+    private val recording = ConcurrentHashMap<Long, Long>()
 
     override suspend fun onStart(scope: CoroutineScope) {
         // One collector preserves ordering across event types, including immediate
@@ -204,7 +205,7 @@ class MetricComponent(
                     // makes a restart visible: without it the counter climbs straight through every
                     // cut and the room looks healthy while it is actually restarting every ~10s.
                     m.sessionBytes.set(0)
-                    recording.add(e.roomId)
+                    recording[e.roomId] = System.currentTimeMillis()
                 }
 
                 is RecordingStopped -> {
@@ -238,7 +239,7 @@ class MetricComponent(
 
                 is RoomStatusChanged -> {
                     // Record model schedule when room goes live (not offline)
-                    if (!github.rikacelery.v3.data.RoomStatus.isOffline(e.newStatus)) {
+                    if (e.newStatus == "LIVE") {
                         ModelSchedule.record(e.roomId, System.currentTimeMillis())
                     }
                 }
@@ -247,6 +248,8 @@ class MetricComponent(
             }
         }
     }
+
+    fun recordingStartTime(roomId: Long): Long? = recording[roomId]
 
     fun prometheusText(): String {
         val sb = StringBuilder()
@@ -281,15 +284,44 @@ class MetricComponent(
             "Bytes downloaded in the current recording session (resets when a session starts)",
             "counter"
         )
-        family("xhrec_cdn_cooldown", "CDN host cooling down for segment downloads (1) or not (0)", "gauge")
         family("xhrec_room_cut_total", "File cuts, by reason", "counter")
         family("xhrec_room_recordings_stopped_total", "Recording sessions that ended, by reason", "counter")
-        family("xhrec_cdn_estimated_duration_ms", "CDN host estimated duration at current time", "gauge")
-        family("xhrec_cdn_confidence", "CDN host prediction confidence (0-1)", "gauge")
-        family("xhrec_cdn_total_successes", "CDN host total successful downloads", "counter")
-        family("xhrec_cdn_total_errors", "CDN host total errors", "counter")
-        family("xhrec_cdn_playlist_failures", "CDN host consecutive playlist fetch failures", "gauge")
-        family("xhrec_cdn_playlist_cooldown", "CDN host cooling down for playlists (1) or not (0)", "gauge")
+        family("xhrec_cdn_estimated_duration_ms", "Estimated master or media playlist fetch time in milliseconds", "gauge")
+        family("xhrec_cdn_segment_ms_per_mib", "Estimated segment transfer time per MiB", "gauge")
+        family("xhrec_cdn_in_flight", "Outstanding requests per CDN host and request kind", "gauge")
+        family("xhrec_cdn_cooldown", "Whether a CDN host is cooling down for this request kind", "gauge")
+        family("xhrec_cdn_total_successes", "Successful requests per CDN host and request kind", "counter")
+        family("xhrec_cdn_total_errors", "Failures attributed to each CDN host and request kind", "counter")
+        family("xhrec_cdn_playlist_failures", "Consecutive media playlist failures attributed to this host", "gauge")
+        family("xhrec_cdn_playlist_cooldown", "Whether a host is cooling down for media playlists", "gauge")
+        family("xhrec_cdn_segments_served_total", "Segments served by this CDN host", "counter")
+        family("xhrec_cdn_segment_failures_total", "Segment failures attributed to this CDN host", "counter")
+        family("xhrec_cdn_segment_duration_seconds", "Actual segment fetch time per CDN host", "histogram")
+
+        fun escape(value: String) = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        for (selector in cdnSelectors) {
+            for (host in selector.snapshot()) {
+                val labels = "pool=\"${escape(selector.pool)}\",host=\"${escape(host.host)}\""
+                val byKind = "$labels,kind=\"${host.kind.name.lowercase()}\""
+                val cooling = if (host.cooling) 1 else 0
+                sb.appendLine("xhrec_cdn_in_flight{$byKind} ${host.inFlight}")
+                sb.appendLine("xhrec_cdn_cooldown{$byKind} $cooling")
+                sb.appendLine("xhrec_cdn_total_successes{$byKind} ${host.totalSuccesses}")
+                sb.appendLine("xhrec_cdn_total_errors{$byKind} ${host.totalErrors}")
+                if (host.kind == CdnSelector.Kind.SEGMENT) {
+                    host.estimatedMs?.let { sb.appendLine("xhrec_cdn_segment_ms_per_mib{$labels} $it") }
+                    sb.appendLine("xhrec_cdn_segments_served_total{$labels} ${host.totalSuccesses}")
+                    sb.appendLine("xhrec_cdn_segment_failures_total{$labels} ${host.totalErrors}")
+                    host.segmentDuration?.appendSeries(sb, "xhrec_cdn_segment_duration_seconds", labels)
+                } else {
+                    host.estimatedMs?.let { sb.appendLine("xhrec_cdn_estimated_duration_ms{$byKind} $it") }
+                    if (host.kind == CdnSelector.Kind.PLAYLIST) {
+                        sb.appendLine("xhrec_cdn_playlist_failures{$labels} ${host.consecutiveFailures}")
+                        sb.appendLine("xhrec_cdn_playlist_cooldown{$labels} $cooling")
+                    }
+                }
+            }
+        }
 
         metrics.forEach { (roomId, m) ->
             val total = m.proxyCount.get() + m.directCount.get()
@@ -314,7 +346,7 @@ class MetricComponent(
             }
 
             // `xhrec_recording` answers 0 for every tracked room, so it stays outside the gate below.
-            sb.appendLine("xhrec_recording{roomId=\"$roomId\"} ${if (roomId in recording) 1 else 0}")
+            sb.appendLine("xhrec_recording{roomId=\"$roomId\"} ${if (recording.containsKey(roomId)) 1 else 0}")
 
             // Session-scoped gauges: exported only while a session is running. They describe "the
             // file being written right now, and the segments feeding it", so once the session ends
@@ -323,7 +355,7 @@ class MetricComponent(
             //
             // Gated on the session rather than on "the value is non-zero": `downloading_current` is
             // legitimately zero between polls, and skipping it then would make the series flap.
-            if (roomId !in recording) return@forEach
+            if (!recording.containsKey(roomId)) return@forEach
 
             val avgLatency = synchronized(m) {
                 if (m.latencySamples.isNotEmpty()) m.latencySamples.average() else 0.0
@@ -341,25 +373,7 @@ class MetricComponent(
             sb.appendLine("xhrec_segment_downloaded_current{roomId=\"$roomId\"} ${m.segmentDownloaded.get()}")
         }
 
-        // CDN host duration metrics
         val now = System.currentTimeMillis()
-        val cdnStats = CdnSelector.snapshot()
-        cdnStats.forEach { (host, stat) ->
-            val durLabel = if (stat.estimatedDurationMs.isNaN()) "-1" else stat.estimatedDurationMs.toLong().toString()
-            sb.appendLine("xhrec_cdn_estimated_duration_ms{host=\"$host\",source=\"${stat.estimateSource}\"} $durLabel")
-            sb.appendLine("xhrec_cdn_confidence{host=\"$host\"} ${stat.confidence}")
-            sb.appendLine("xhrec_cdn_total_successes{host=\"$host\"} ${stat.totalSuccesses}")
-            sb.appendLine("xhrec_cdn_total_errors{host=\"$host\"} ${stat.totalErrors}")
-            sb.appendLine("xhrec_cdn_playlist_failures{host=\"$host\"} ${stat.playlistFailures}")
-            sb.appendLine("xhrec_cdn_playlist_cooldown{host=\"$host\"} ${if (stat.playlistCooldownUntil > now) 1 else 0}")
-            sb.appendLine("xhrec_cdn_cooldown{host=\"$host\"} ${if (stat.cooldownUntil > now) 1 else 0}")
-        }
-
-        // Connection-level telemetry for the human-paced clients (playlist / master / preconfig),
-        // which is what separates the two causes of a playlist timeout:
-        //   reused climbing and waitHeadersAvg ≈ the per-attempt timeout -> dead pooled connection
-        //   newConnections climbing and connectAvg high                 -> host/edge is slow to dial
-        // The first is answered by the client eviction, the second by rotating the host.
         val connStats = HttpConnectionStats.snapshot()
         if (connStats.isNotEmpty()) {
             sb.appendLine("# HELP xhrec_http_requests_total Requests observed on a human-paced HTTP client")

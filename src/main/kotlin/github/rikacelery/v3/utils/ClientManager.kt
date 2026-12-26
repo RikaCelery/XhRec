@@ -4,11 +4,14 @@ import io.ktor.client.*
 import io.ktor.client.engine.okhttp.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
+import io.ktor.client.plugins.cookies.*
 import io.ktor.client.plugins.logging.*
 import io.ktor.client.plugins.websocket.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import com.github.zhkl0228.impersonator.ImpersonatorFactory
 import okhttp3.ConnectionPool
+import okhttp3.OkHttpClientFactory
 import okhttp3.Protocol
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
@@ -49,11 +52,6 @@ object ClientManager {
         if (stream) ConnectionPool(4, 30, TimeUnit.SECONDS)
         else ConnectionPool(16, 5, TimeUnit.MINUTES)
 
-    /**
-     * http1=true forces HTTP/1.1 — required for the stripchat.com WAF: its HTTP/2
-     * fingerprint check rejects OkHttp (non-browser h2), while HTTP/1.1 + browser
-     * navigation headers passes. CDN clients (doppiocdn.org) keep HTTP/2.
-     */
     private fun clientDirect(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient {
         val stream = isStreamKey(key)
         // Created once and captured: Ktor derives a separate OkHttpClient per request-timeout
@@ -116,6 +114,36 @@ object ClientManager {
         }
     }
 
+    private fun clientImpersonated(key: String, expectSuccess: Boolean, cookieJarKey: String): HttpClient {
+        val stream = isStreamKey(key)
+        val pool = newPool(stream)
+        val proxyEnv = System.getenv("http_proxy") ?: System.getenv("HTTP_PROXY")
+        logger.info("create impersonated client key={} proxy={} expectSuccess={}", key, proxyEnv, expectSuccess)
+        val cookies = cookieStorage(cookieJarKey)
+        val builder = OkHttpClientFactory.create(ImpersonatorFactory.macChrome())
+            .newHttpClient()
+            .newBuilder()
+            .connectionPool(pool)
+            .followSslRedirects(true)
+            .followRedirects(true)
+        if (proxyEnv != null) {
+            val url = Url(proxyEnv)
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(url.host, url.port)))
+        }
+        if (stream) builder.pingInterval(20, TimeUnit.SECONDS)
+        val materialized = builder.build()
+        return HttpClient(OkHttp) {
+            configureClient()
+            // Ktor's DefaultTransform adds `Accept: */*` at the front of the request headers.
+            // The impersonator interceptor rewrites browser headers in place but cannot move an
+            // existing key, so that default would change the browser's header order.
+            useDefaultTransformers = false
+            this.expectSuccess = expectSuccess
+            install(HttpCookies) { storage = cookies }
+            engine { preconfigured = materialized }
+        }
+    }
+
     /**
      * Clients for one base key, split by the flags they were built with. The cache key must include
      * `http1`/`expectSuccess`: before this, a client built for one flag set was handed to callers
@@ -132,7 +160,14 @@ object ClientManager {
 
     private val clientsProxied = HashMap<String, ClientCache>()
     private val clientsDirect = HashMap<String, ClientCache>()
+    // client key -> cookie-jar/session key -> clients. Cookies must be shared by every request
+    // that uses one token, while different accounts must never share their cookie jars.
+    private val clientsImpersonated = HashMap<String, HashMap<String, ClientCache>>()
+    private val impersonatedCookies = HashMap<String, AcceptAllCookiesStorage>()
     private val lock = Any()
+
+    private fun cookieStorage(cookieJarKey: String): AcceptAllCookiesStorage =
+        impersonatedCookies.getOrPut(cookieJarKey) { AcceptAllCookiesStorage() }
 
     private fun HttpClientConfig<OkHttpConfig>.configureClient() {
         install(HttpTimeout) {
@@ -159,26 +194,7 @@ object ClientManager {
             }
             constantDelay(300)
         }
-        install(DefaultRequest.Plugin) {
-            headers {
-                append(
-                    HttpHeaders.Accept,
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
-                )
-                append(
-                    HttpHeaders.UserAgent,
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0"
-                )
-                append(HttpHeaders.AcceptLanguage, "en,zh-CN;q=0.9,zh;q=0.8")
-                append(HttpHeaders.Connection, "keep-alive")
-                // browser navigation fingerprint — required by the stripchat WAF on HTTP/1.1
-                append("Sec-Fetch-Dest", "document")
-                append("Sec-Fetch-Mode", "navigate")
-                append("Sec-Fetch-Site", "none")
-                append("Sec-Fetch-User", "?1")
-                append("Upgrade-Insecure-Requests", "1")
-            }
-        }
+
     }
 
     fun getClient(key: String): HttpClient = getClient(key, http1 = false)
@@ -189,6 +205,44 @@ object ClientManager {
                 clientDirect(key, http1, expectSuccess)
             }
         }
+    }
+
+    /**
+     * Browser-programmed (TLS + HTTP/2) client. Only the impersonated path knows how to preserve
+     * the browser header order, so it does not expose an `http1` switch.
+     */
+    fun getImpersonatedClient(key: String, expectSuccess: Boolean = true, cookieJarKey: String = key): HttpClient {
+        synchronized(lock) {
+            val byJar = clientsImpersonated.getOrPut(key) { HashMap() }
+            return byJar.getOrPut(cookieJarKey) { ClientCache() }.get(http1 = false, expectSuccess) {
+                clientImpersonated(key, expectSuccess, cookieJarKey)
+            }
+        }
+    }
+
+    /**
+     * Put an explicit account Cookie header into the session's persistent jar with Path=/. This is
+     * the browser equivalent of the user having logged in; Ktor's HttpCookies plugin then supplies
+     * it on the token request and all later playlist/segment requests of the same session.
+     */
+    suspend fun seedImpersonatedCookies(cookieJarKey: String, url: String, cookieHeader: String): Boolean {
+        val cookies = parseClientCookiesHeader(cookieHeader)
+        if (cookies.isEmpty()) return false
+        val target = Url(url)
+        val storage = synchronized(lock) { cookieStorage(cookieJarKey) }
+        for ((name, value) in cookies) {
+            storage.addCookie(
+                target,
+                Cookie(
+                    name = name,
+                    value = value,
+                    encoding = CookieEncoding.RAW,
+                    domain = target.host,
+                    path = "/"
+                )
+            )
+        }
+        return true
     }
 
     fun getProxiedClient(key: String): HttpClient = getProxiedClient(key, http1 = false)
@@ -217,6 +271,10 @@ object ClientManager {
                 cache.closeAll()
                 logger.debug("Evicted direct client {}", key)
             }
+            clientsImpersonated.remove(key)?.let { byJar ->
+                byJar.values.forEach { it.closeAll() }
+                logger.debug("Evicted impersonated clients {}", key)
+            }
         }
     }
 
@@ -236,8 +294,11 @@ object ClientManager {
         synchronized(lock) {
             clientsProxied.values.forEach { it.closeAll() }
             clientsDirect.values.forEach { it.closeAll() }
+            clientsImpersonated.values.forEach { byJar -> byJar.values.forEach { it.closeAll() } }
             clientsProxied.clear()
             clientsDirect.clear()
+            clientsImpersonated.clear()
+            impersonatedCookies.clear()
         }
     }
 }

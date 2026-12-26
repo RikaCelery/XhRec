@@ -1,27 +1,22 @@
 package github.rikacelery.v3.utils
 
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
-import java.time.ZonedDateTime
-import java.time.ZoneId
-import kotlin.test.*
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class ExportVerifyTest {
     @Test
-    fun cdnSelector_export_has_no_type_error() {
-        val zone = ZoneId.systemDefault()
-        val now = ZonedDateTime.of(2024, 1, 15, 10, 30, 0, 0, zone).toInstant().toEpochMilli()
-        CdnSelector.reset()
-        // Record data (many slots, triggers EWMA array serialization)
-        repeat(5) {
-            CdnSelector.record("cdn-a.com", 200, now = now)
-            CdnSelector.record("cdn-b.com", 500, now = now)
-        }
-        CdnSelector.recordFailure("cdn-a.com", now)
-        // Export must not throw
-        val json = CdnSelector.exportState()
-        assertTrue(json.isNotEmpty())
-        assertTrue(json.contains("slotEwma"))
-        assertTrue(json.contains("-1.0"), "NaN should be exported as the -1.0 sentinel")
-        println("EXPORT_OK, json length: " + json.length)
+    fun legacy_state_is_only_applied_to_the_original_platform(@TempDir directory: File) = runTest {
+        val file = File(directory, "xhrec-predictions.json")
+        file.writeText("""{"cdn":{"stats":{"a":{"globalEwma":-1.0,"probeDurationMs":-1.0},"b":{"probeDurationMs":50.0}}}}""")
+        val xh = CdnSelector("xhamsterlive")
+        val other = CdnSelector("other")
+        PredictionStore(file.path, this, selectors = listOf(other, xh)).save()
+        assertTrue(other.snapshot().isEmpty())
+        assertEquals(50.0, xh.snapshot().single { it.host == "b" }.estimatedMs)
+        assertTrue(xh.snapshot().none { it.estimatedMs == -1.0 })
     }
 }

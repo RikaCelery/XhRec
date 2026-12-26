@@ -1,11 +1,6 @@
 package github.rikacelery.v3.events
 
-import kotlinx.serialization.json.JsonObject
 import java.io.File
-
-data class Segment(val url: String, val index: Int) {
-    override fun toString() = "Segment(#$index $url)"
-}
 
 // ── Room Events ──
 
@@ -21,11 +16,6 @@ data class RoomRemoved(val roomId: Long, val name: String) {
 data class RoomStatusChanged(val roomId: Long, val oldStatus: String, val newStatus: String) {
     override fun toString() = "RoomStatusChanged(roomId=$roomId, $oldStatus → $newStatus)"
 }
-/** Stream lifecycle status (created/probing/publishing/distributing/finished) — distinct from room status. */
-data class StreamStatusChanged(val roomId: Long, val oldStatus: String, val newStatus: String) {
-    override fun toString() = "StreamStatusChanged(roomId=$roomId, $oldStatus → $newStatus)"
-}
-
 // ── Recording Events ──
 
 data class RecordingStarted(val roomId: Long, val quality: String = "") {
@@ -34,10 +24,7 @@ data class RecordingStarted(val roomId: Long, val quality: String = "") {
 data class RecordingStopped(val roomId: Long) {
     override fun toString() = "RecordingStopped(roomId=$roomId)"
 }
-/** Session exit report: lastIndex is the highest written HLS segment id; the Scheduler derives the resume point from it */
-data class SessionExit(val roomId: Long, val lastIndex: Long?, val reason: EndReason) {
-    override fun toString() = "SessionExit(roomId=$roomId, lastIndex=$lastIndex, reason=$reason)"
-}
+data class SessionExit(val roomId: Long, val checkpoint: github.rikacelery.v3.platform.WriteCheckpoint?, val reason: EndReason)
 /** Downloader cut-point confirmation: the StreamEnd has entered the DataChannel FIFO */
 data class CutPointDone(val roomId: Long, val generation: Long, val reason: EndReason) {
     override fun toString() = "CutPointDone(roomId=$roomId, gen=$generation, reason=$reason)"
@@ -51,9 +38,6 @@ data class FileProcessed(val roomId: Long, val file: File) {
 
 // ── Download Events ──
 
-data class NewSegments(val roomId: Long, val urls: List<Segment>) {
-    override fun toString() = "NewSegments(roomId=$roomId, count=${urls.size})"
-}
 data class DownloadStarted(
     val roomId: Long,
     val idx: Int,
@@ -111,29 +95,14 @@ data class PlaylistRefreshed(
 
 // ── Platform Events ──
 
-data class LiveMessage(val roomId: Long, val type: String, val body: JsonObject) {
-    override fun toString() = "LiveMessage(roomId=$roomId, type=$type)"
-}
+data class SubscriptionChanged(
+    val channel: github.rikacelery.v3.platform.ChannelKey,
+    val connected: Boolean,
+    val error: String? = null
+)
 
-data class QualitiesAvailable(val roomId: Long, val qualities: List<String>) {
-    override fun toString() = "QualitiesAvailable(roomId=$roomId, qualities=$qualities)"
-}
-
-// ── System Events ──
-
-data class AuthExpired(val userId: Long) {
-    override fun toString() = "AuthExpired(userId=$userId)"
-}
 data class WriterFatal(val roomId: Long, val error: String) {
     override fun toString() = "WriterFatal(roomId=$roomId, error=$error)"
-}
-/** Published after config changes to trigger persistence */
-object PersistConfig {
-    override fun toString() = "PersistConfig"
-}
-/** Published when the host configuration changes (LiveEventSource reconnects on this) */
-object HostsChanged {
-    override fun toString() = "HostsChanged"
 }
 /** Published when the platform WebSocket connection is lost / established. */
 object WsDisconnected {
@@ -146,28 +115,6 @@ object WsReconnected {
 object StopEvent {
     override fun toString() = "StopEvent"
 }
-/** Published when the WS reports a broadcast-settings / stream change — a hint to re-check quality */
-data class QualityChangeHint(val roomId: Long) {
-    override fun toString() = "QualityChangeHint(roomId=$roomId)"
-}
-/** Published when user manually changes quality — triggers immediate quality check */
-data class QualityChangeRequested(val roomId: Long, val newQuality: String) {
-    override fun toString() = "QualityChangeRequested(roomId=$roomId, quality=$newQuality)"
-}
-/**
- * Published whenever a room's recording settings change, carrying the new settings and the
- * room's current status. The scheduler mirrors both, so a switch flipped in the UI takes
- * effect on a room that is already armed or recording — an armed room never refreshes its
- * configuration on its own while it is not recordable (issue #130).
- */
-data class RoomSettingsChanged(
-    val roomId: Long,
-    val settings: github.rikacelery.v3.data.RoomSettings,
-    val status: String
-) {
-    override fun toString() = "RoomSettingsChanged(roomId=$roomId, status=$status, settings=$settings)"
-}
-
 // ── Misc ──
 
 enum class EndReason { SizeLimit, TimeLimit, StreamEnd, UserStop, NewInit, StatusChanged, WriterError }

@@ -111,11 +111,13 @@ If the requested quality is unavailable, the closest match is selected automatic
 
 Platform domains and stream decryption key store. Created with defaults on first run if absent.
 
+The platform-framework adapter reads the HLS settings below from `xhamsterlive.json` or the path in `XHREC_XHLIVE_CONFIG`. An explicit `hlsHosts` list replaces the defaults.
+
 ```json
 {
   "platformHosts": ["stripchat.com"],
   "webSocketHosts": ["websocket-v6.xhamsterlive.com"],
-  "hlsHosts": ["media-hls.doppiocdn.org"],
+  "hlsHosts": ["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"],
   "hlsMasterHost": "edge-hls.doppiocdn.org",
   "webHost": "xhamsterlive.com",
   "previewHost": "zh.xhamsterlive.com",
@@ -134,8 +136,8 @@ Platform domains and stream decryption key store. Created with defaults on first
 |--------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `platformHosts`    | Ordered list of platform API hosts (host only, no `https://`). On request failure the host enters a cooldown and the next host takes over automatically. Default `["stripchat.com"]` |
 | `webSocketHosts`   | Ordered list of WebSocket hosts with the same failover behavior. Default `["websocket-v6.xhamsterlive.com"]`                                            |
-| `hlsHosts`         | Ordered list of CDN hosts used for media playlists and segments. Download speed is measured per host (EWMA) and the fastest host is preferred, while ~10% of connections are randomly routed to other hosts to keep measurements fresh. Default `["media-hls.doppiocdn.org"]` |
-| `hlsMasterHost`    | Host serving the master playlist; the remaining `hlsHosts` are tried as fallbacks. Default `edge-hls.doppiocdn.org`                                     |
+| `hlsHosts` | CDN hosts for media playlists and segments. Rooms on the same adapter share latency, transfer time per MiB, and in-flight request counts. Default `["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"]` |
+| `hlsMasterHost` | Master playlist host, ranked alongside `hlsHosts` using master request latency. Default `edge-hls.doppiocdn.org` |
 | `webHost`          | Host used by the WebUI for room links. Default `xhamsterlive.com`                                                                                       |
 | `previewHost`      | Host used by the WebUI for snapshot previews. Default `zh.xhamsterlive.com`                                                                             |
 | `thumbHost`        | Host used by the WebUI for thumbnail images. Default `img.doppiocdn.org`                                                                                |
@@ -148,6 +150,34 @@ Platform domains and stream decryption key store. Created with defaults on first
 All domains can also be managed at runtime from the WebUI (network icon in the toolbar) or via
 `GET /config/hosts` / `POST /config/hosts`; changes are persisted to `xhrec.json` and applied live
 (WebSocket reconnects, CDN selection switches immediately).
+
+### DRM and encrypted HLS
+
+The Chaturbate and XHamsterLive adapters inspect `#EXT-X-KEY` / `#EXT-X-SESSION-KEY`
+at startup and on every media-playlist refresh. `SAMPLE-AES*`, CENC, and
+Widevine/FairPlay/PlayReady markers are rejected with a clear
+`DRM-protected stream, cannot record` error through the non-retryable
+`DriverError.PermanentUnit`; plain `AES-128` is also unsupported and rejected separately.
+fMP4 init segments are checked for encrypted `encv` / `enca` sample entries in `stsd`.
+Valid media written before a mid-stream switch is kept. No CDM, license request or
+decryption is implemented; this HLS metadata check does not apply to the ManyVids Agora
+RTC path.
+
+### ManyVids RTC adapter
+
+The `platform-framework` registry includes the `manyvids` platform. Its proxy is a
+**separately deployed, long-running Go HTTP daemon container** under
+[`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md); it is not embedded in or started by
+XhRec. The daemon uses the official **Agora Server Gateway Go SDK** to receive a public channel
+and ffmpeg to expose standard MPEG-TS (H.264/AAC). XhRec's `ManyVidsRtcDriver` pulls that HTTP
+stream and the framework's `ContinuousDriver` archives it as raw `.ts`. XhRec only configures
+`proxyBaseUrl`, optional `apiToken` and HTTP settings via `manyvids.json` or
+`XHREC_MANYVIDS_CONFIG`. Continuous RTC sources require the room to allow
+`allowedCuts=["RECONNECT"]` and `allowedOutputs=["RAW_ARCHIVE"]` via `POST /settings?id=<id>`;
+the default HLS-oriented requirements reject continuous sources. Only public guest rooms are
+supported (no private/paid access). See
+[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md) for the HTTP API, standalone
+Docker build, configuration and limitations.
 
 ### users.txt
 

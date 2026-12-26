@@ -138,7 +138,7 @@ class MseStore : DataHook {
         rooms[roomId]?.sseChannels?.remove(ch)
     }
 
-    private fun isInitSegment(msg: StreamData): Boolean = msg.meta.url.contains("_init_")
+    private fun isInitSegment(msg: StreamData): Boolean = msg.initialization
 
     private fun extractMime(init: ByteArray): String {
         var i = 0

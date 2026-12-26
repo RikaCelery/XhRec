@@ -14,7 +14,7 @@ class PerformanceBaselineTest {
 
     private val rng = Random(42)
 
-    private fun cdnDataset(n: Int): Pair<Array<DoubleArray>, DoubleArray> {
+    private fun regressionDataset(n: Int): Pair<Array<DoubleArray>, DoubleArray> {
         val x = Array(n) { i ->
             doubleArrayOf(
                 (i % 24).toDouble(),
@@ -52,7 +52,7 @@ class PerformanceBaselineTest {
         println("=== GBDT TRAIN BASELINE (regression, 40 trees, depth 4, minLeaf 6) ===")
         var lastModel: Gbdt.Model? = null
         for (n in sizes) {
-            val (x, y) = cdnDataset(n)
+            val (x, y) = regressionDataset(n)
             val g = Gbdt(task = Gbdt.Task.REGRESSION, nTrees = 40, maxDepth = 4, minLeaf = 6)
             val ms = measureTimeMillis {
                 lastModel = g.train(x, y, List(11) { "f" + it })
@@ -62,7 +62,7 @@ class PerformanceBaselineTest {
 
         val model = lastModel!!
         val g = Gbdt(task = Gbdt.Task.REGRESSION)
-        val (tx, _) = cdnDataset(1)
+        val (tx, _) = regressionDataset(1)
         val feature = tx[0]
         assertTrue(model.trees.isNotEmpty(), "training must produce trees")
         assertTrue(g.predict(model, feature).isFinite(), "a prediction must be a finite number")
@@ -136,14 +136,15 @@ class PerformanceBaselineTest {
         val dir = createTempDirectory("ml-perf-store").toFile()
         try {
             PredictionSampleStore.configure(dir)
-            val n = 8000
+            val n = 1000
             val ms = measureTimeMillis {
                 repeat(n) { i ->
-                    PredictionSampleStore.recordCdn(
-                        PredictionSampleStore.CdnSample(
-                            ts = i.toLong(), host = "cdn-" + (i % 3), durationMs = 100.0,
+                    PredictionSampleStore.recordSchedule(
+                        PredictionSampleStore.ScheduleSample(
+                            ts = i.toLong(), roomId = (i % 3).toLong(),
                             hour = i % 24, dow = i % 7, isWeekend = 0,
-                            recentAvg = 90.0, recentStd = 5.0, failures = 0, probeMs = -1.0, success = 1
+                            hourHist = 0.4, weekdayHist = 0.3, weekendHist = 0.1,
+                            hoursSinceLast = 24.0, totalCount = 5, wentLive = i % 2
                         )
                     )
                 }
@@ -152,10 +153,10 @@ class PerformanceBaselineTest {
             println()
             println("=== SAMPLE STORE BASELINE ===")
             println("  record+flush " + n + " samples  ->  " + fmtMs(ms))
-            val size = File(dir, "ml-cdn-samples.jsonl").length()
+            val size = File(dir, "ml-schedule-samples.jsonl").length()
             println("  file size  ->  " + "%.1f".format(size / 1024.0) + " KB")
             assertTrue(size > 0, "the sample file must be written")
-            assertTrue(PredictionSampleStore.cdnCount() >= n, "recorded samples must be retained")
+            assertTrue(PredictionSampleStore.scheduleCount() == n, "recorded samples must be retained")
         } finally {
             PredictionSampleStore.clear(deleteFiles = true)
             dir.deleteRecursively()

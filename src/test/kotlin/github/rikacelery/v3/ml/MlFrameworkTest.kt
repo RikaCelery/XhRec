@@ -1,6 +1,5 @@
 package github.rikacelery.v3.ml
 
-import github.rikacelery.v3.utils.CdnSelector
 import github.rikacelery.v3.utils.ModelSchedule
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -12,12 +11,10 @@ import kotlin.io.path.createTempDirectory
 import kotlin.math.abs
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
  * End-to-end tests for the pure-JVM GBDT ML stack:
- * sample store → train → model persist → CDN select / schedule predict.
  *
  * Data dir is always the process working directory in production
  * (Docker WORKDIR=/config). Tests inject a temp dir via configure().
@@ -35,12 +32,8 @@ class MlFrameworkTest {
     @BeforeEach
     fun setUp() {
         dir = createTempDirectory("ml-fw").toFile()
-        PredictionSampleStore.clear(deleteFiles = true)
         PredictionSampleStore.configure(dir)
         PredictionEngine.resetModels()
-        CdnSelector.reset()
-        CdnSelector.updateHosts(listOf("cdn-fast.example", "cdn-slow.example"))
-        CdnSelector.exploreProbability = 0.0
         ModelSchedule.reset()
     }
 
@@ -48,7 +41,6 @@ class MlFrameworkTest {
     fun tearDown() {
         PredictionEngine.resetModels()
         PredictionSampleStore.clear(deleteFiles = true)
-        CdnSelector.reset()
         ModelSchedule.reset()
         dir.deleteRecursively()
     }
@@ -94,13 +86,7 @@ class MlFrameworkTest {
     // ── Sample store ────────────────────────────────────────────────────────
 
     @Test
-    fun sample_store_roundtrip_cdn_and_schedule() {
-        PredictionSampleStore.recordCdn(
-            PredictionSampleStore.CdnSample(
-                ts = 1, host = "a", durationMs = 100.0, hour = 10, dow = 0, isWeekend = 0,
-                recentAvg = 90.0, recentStd = 5.0, failures = 0, probeMs = 80.0, success = 1
-            )
-        )
+    fun sample_store_roundtrip_schedule() {
         PredictionSampleStore.recordSchedule(
             PredictionSampleStore.ScheduleSample(
                 ts = 2, roomId = 42, hour = 20, dow = 0, isWeekend = 0,
@@ -110,87 +96,13 @@ class MlFrameworkTest {
         )
         PredictionSampleStore.flush()
 
-        assertTrue(File(dir, "ml-cdn-samples.jsonl").exists())
         assertTrue(File(dir, "ml-schedule-samples.jsonl").exists())
 
         PredictionSampleStore.clear()
         PredictionSampleStore.configure(dir)
-        assertEquals(1, PredictionSampleStore.cdnCount())
         assertEquals(1, PredictionSampleStore.scheduleCount())
-        assertEquals("a", PredictionSampleStore.cdnSnapshot().first().host)
         assertEquals(42L, PredictionSampleStore.scheduleSnapshot().first().roomId)
     }
-
-    // ── CDN engine ──────────────────────────────────────────────────────────
-
-    @Test
-    fun cdn_engine_trains_and_prefers_faster_host() {
-        val now = ts(20)
-        repeat(30) {
-            CdnSelector.record("cdn-fast.example", durationMs = 80, now = now + it * 1000L)
-            CdnSelector.record("cdn-slow.example", durationMs = 400, now = now + it * 1000L)
-        }
-
-        repeat(60) { i ->
-            val hour = 10 + (i % 10)
-            PredictionSampleStore.recordCdn(
-                PredictionSampleStore.CdnSample(
-                    ts = now + i,
-                    host = "cdn-fast.example",
-                    durationMs = 70.0 + (i % 5),
-                    hour = hour, dow = 0, isWeekend = 0,
-                    recentAvg = 80.0, recentStd = 10.0, failures = 0, probeMs = 75.0, success = 1
-                )
-            )
-            PredictionSampleStore.recordCdn(
-                PredictionSampleStore.CdnSample(
-                    ts = now + i,
-                    host = "cdn-slow.example",
-                    durationMs = 350.0 + (i % 5),
-                    hour = hour, dow = 0, isWeekend = 0,
-                    recentAvg = 380.0, recentStd = 20.0, failures = 0, probeMs = 360.0, success = 1
-                )
-            )
-        }
-        assertTrue(PredictionSampleStore.cdnCount() >= 120)
-
-        PredictionEngine.trainCdn()
-        val st = PredictionEngine.status()
-        assertTrue(st.cdnModelReady, "CDN model should be ready after train")
-        assertTrue(st.cdnTrees > 0)
-        assertTrue(File(dir, "ml-cdn-model.json").exists(), "model file under test dataDir")
-        assertEquals(dir.absolutePath, st.dataDir)
-
-        val dFast = assertNotNull(PredictionEngine.predictCdnDurationMs("cdn-fast.example", now))
-        val dSlow = assertNotNull(PredictionEngine.predictCdnDurationMs("cdn-slow.example", now))
-        assertTrue(dFast < dSlow, "fast host predicted $dFast should be < slow $dSlow")
-
-        val best = assertNotNull(
-            PredictionEngine.selectBestCdn(listOf("cdn-fast.example", "cdn-slow.example"), now)
-        )
-        assertEquals("cdn-fast.example", best)
-
-        val selected = CdnSelector.select(now)
-        assertEquals("cdn-fast.example", selected)
-    }
-
-    @Test
-    fun cdn_engine_cold_start_returns_null() {
-        PredictionEngine.resetModels()
-        PredictionSampleStore.clear()
-        assertNull(PredictionEngine.selectBestCdn(listOf("a", "b")))
-        assertNull(PredictionEngine.predictCdnDurationMs("a"))
-        PredictionSampleStore.recordCdn(
-            PredictionSampleStore.CdnSample(
-                ts = 1, host = "a", durationMs = 100.0, hour = 1, dow = 0, isWeekend = 0,
-                recentAvg = 100.0, recentStd = 1.0, failures = 0, probeMs = -1.0, success = 1
-            )
-        )
-        PredictionEngine.trainCdn()
-        assertTrue(!PredictionEngine.status().cdnModelReady)
-    }
-
-    // ── Schedule engine ─────────────────────────────────────────────────────
 
     @Test
     fun schedule_engine_trains_and_peaks_at_live_hour() {
@@ -240,19 +152,8 @@ class MlFrameworkTest {
     }
 
     @Test
-    fun trainAll_writes_both_models_when_data_sufficient() {
+    fun trainAll_writes_schedule_model_when_data_sufficient() {
         val now = ts(20)
-        repeat(50) { i ->
-            PredictionSampleStore.recordCdn(
-                PredictionSampleStore.CdnSample(
-                    ts = now + i,
-                    host = if (i % 2 == 0) "cdn-fast.example" else "cdn-slow.example",
-                    durationMs = if (i % 2 == 0) 90.0 else 300.0,
-                    hour = 20, dow = 0, isWeekend = 0,
-                    recentAvg = 100.0, recentStd = 10.0, failures = 0, probeMs = -1.0, success = 1
-                )
-            )
-        }
         repeat(40) { i ->
             PredictionSampleStore.recordSchedule(
                 PredictionSampleStore.ScheduleSample(
@@ -276,25 +177,9 @@ class MlFrameworkTest {
 
         PredictionEngine.trainAll()
         val s = PredictionEngine.status()
-        assertEquals(dir.absolutePath, s.dataDir)
-        assertTrue(s.cdnModelReady)
         assertTrue(s.scheduleModelReady)
-        assertTrue(s.cdnSamples >= 50)
         assertTrue(s.scheduleSamples >= 30)
-        assertTrue(File(dir, "ml-cdn-model.json").exists())
         assertTrue(File(dir, "ml-schedule-model.json").exists())
-    }
-
-    @Test
-    fun onCdnSuccess_records_sample_via_selector_hook() {
-        val now = ts(12)
-        val before = PredictionSampleStore.cdnCount()
-        CdnSelector.record("cdn-fast.example", 120, now)
-        assertTrue(PredictionSampleStore.cdnCount() > before)
-        val s = PredictionSampleStore.cdnSnapshot().last()
-        assertEquals("cdn-fast.example", s.host)
-        assertEquals(120.0, s.durationMs)
-        assertEquals(1, s.success)
     }
 
     @Test
@@ -310,37 +195,43 @@ class MlFrameworkTest {
     }
 
     @Test
-    fun model_reload_from_disk_restores_inference() {
-        val now = ts(20)
-        repeat(80) { i ->
-            PredictionSampleStore.recordCdn(
-                PredictionSampleStore.CdnSample(
-                    ts = now + i,
-                    host = if (i % 2 == 0) "cdn-fast.example" else "cdn-slow.example",
-                    durationMs = if (i % 2 == 0) 80.0 else 320.0,
-                    hour = 20, dow = 0, isWeekend = 0,
-                    recentAvg = 100.0, recentStd = 10.0, failures = 0, probeMs = -1.0, success = 1
-                )
-            )
-        }
-        PredictionEngine.trainCdn()
-        assertTrue(PredictionEngine.status().cdnModelReady)
-        PredictionEngine.resetModels()
-        assertTrue(!PredictionEngine.status().cdnModelReady)
+    fun future_hours_use_saturday_and_elapsed_time_after_friday_midnight() {
+        val friday = ts(23, 4)
+        ModelSchedule.record(42, ts(22, 4))
+        // Score high only on weekends at least 1.5 hours after the last broadcast.
+        val tree = Gbdt.Tree(listOf(
+            Gbdt.Node(feature = 2, threshold = 0.5, left = 2, right = 1, isLeaf = false),
+            Gbdt.Node(feature = 7, threshold = 1.5, left = 2, right = 3, isLeaf = false),
+            Gbdt.Node(value = -5.0),
+            Gbdt.Node(value = 5.0)
+        ))
+        val model = Gbdt.Model("BINARY", 0.0, 1.0, listOf(tree))
+        Gbdt.save(model, File(dir, "ml-schedule-model.json"))
+        PredictionEngine.loadModels()
 
-        // simulate restart: configure same dir + load via start's load path
-        PredictionSampleStore.configure(dir)
-        // trainCdn not needed — load model file through private load via trainAll skip + manual
-        val loaded = Gbdt.load(File(dir, "ml-cdn-model.json"))
-        assertNotNull(loaded)
-        // re-train is heavy; instead call trainCdn which overwrites, OR expose load.
-        // Use trainAll after samples already there — loads not automatic without start().
-        // Direct: put model back by training is ok; better assert file load works:
-        assertTrue(loaded.trees.isNotEmpty())
-        val pred = Gbdt(task = Gbdt.Task.REGRESSION).predict(
-            loaded,
-            doubleArrayOf(20.0, 0.0, 0.0, 1.0, 100.0, 10.0, 0.0, -1.0, 100.0, 100.0, 1.0)
-        )
-        assertTrue(pred > 0.0)
+        assertTrue(assertNotNull(PredictionEngine.predictLiveProbability(42, 0, friday)) < 0.01)
+        assertTrue(assertNotNull(PredictionEngine.predictLiveSoonMl(42, 2, friday)) > 0.99)
+        assertEquals(0, PredictionEngine.nextPredictedHourMl(42, friday))
+    }
+
+    @Test
+    fun switching_to_empty_directory_discards_previous_samples() {
+        ModelSchedule.record(42, ts())
+        assertEquals(3, PredictionSampleStore.scheduleCount())
+        PredictionSampleStore.configure(File(dir, "empty"))
+        assertEquals(0, PredictionSampleStore.scheduleCount())
+        PredictionSampleStore.clear(deleteFiles = true)
+        ModelSchedule.record(42, ts())
+        assertEquals(0, PredictionSampleStore.scheduleCount())
+    }
+
+    @Test
+    fun training_features_use_only_previous_broadcasts() {
+        ModelSchedule.record(42, ts(20))
+        ModelSchedule.record(42, ts(21, 1))
+        val samples = PredictionSampleStore.scheduleSnapshot()
+        assertTrue(samples.take(3).all { it.totalCount == 0 && it.hourHist == 0.0 })
+        assertTrue(samples.takeLast(3).all { it.totalCount == 1 && it.hoursSinceLast == 25.0 })
+        assertEquals(0.0, samples[3].hourHist)
     }
 }

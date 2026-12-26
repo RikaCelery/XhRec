@@ -102,11 +102,13 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 
 平台域名与流解密密钥存储。首次运行时如不存在则会创建默认文件。
 
+在 platform-framework 架构中，适配器从 `xhamsterlive.json` 或 `XHREC_XHLIVE_CONFIG` 指定的路径读取下列 HLS 配置。显式设置的 `hlsHosts` 会覆盖默认列表。
+
 ```json
 {
   "platformHosts": ["stripchat.com"],
   "webSocketHosts": ["websocket-v6.xhamsterlive.com"],
-  "hlsHosts": ["media-hls.doppiocdn.org"],
+  "hlsHosts": ["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"],
   "hlsMasterHost": "edge-hls.doppiocdn.org",
   "webHost": "xhamsterlive.com",
   "previewHost": "zh.xhamsterlive.com",
@@ -125,8 +127,8 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 |---------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `platformHosts`     | 平台 API 域名列表（仅主机名，不带 `https://`，有序，第一个为主域名）。请求失败时该域名进入冷却，自动切换到下一个可用域名。默认 `["stripchat.com"]` |
 | `webSocketHosts`    | WebSocket 域名列表（有序，同样支持失败自动切换）。默认 `["websocket-v6.xhamsterlive.com"]`                                                |
-| `hlsHosts`          | CDN 数据域名列表（媒体 playlist 与分片）。系统按 EWMA 记录每个域名的下载速度，优先选择最快域名，同时约 10% 的连接随机分配给其它域名以保持测速新鲜。默认 `["media-hls.doppiocdn.org"]` |
-| `hlsMasterHost`     | master playlist 域名，失败时依次尝试 `hlsHosts` 作为后备。默认 `edge-hls.doppiocdn.org`                                                    |
+| `hlsHosts` | 媒体 playlist 和分片的 CDN 域名。同一适配器下的房间共享延迟、分片每 MiB 耗时和在途请求数。默认 `["media-hls.doppiocdn.org", "media-hls.doppiocdn.net"]` |
+| `hlsMasterHost` | master playlist 域名，与 `hlsHosts` 一起按 master 请求表现选路。默认 `edge-hls.doppiocdn.org` |
 | `webHost`           | WebUI 房间链接域名。默认 `xhamsterlive.com`                                                                                                |
 | `previewHost`       | WebUI 快照预览 API 域名。默认 `zh.xhamsterlive.com`                                                                                        |
 | `thumbHost`         | WebUI 缩略图域名。默认 `img.doppiocdn.org`                                                                                                 |
@@ -138,6 +140,30 @@ https://stripchat.com/modelD q:highest nopublic nofreespy autopay:private
 
 所有域名也可以在运行时通过 WebUI（工具栏网络图标）或 `GET /config/hosts` / `POST /config/hosts` 管理，
 修改会持久化到 `xhrec.json` 并即时生效（WebSocket 自动重连，CDN 优选立即切换）。
+
+### DRM 与加密 HLS
+
+Chaturbate 和 XHamsterLive 适配器会在开始及每次刷新媒体播放列表时检查
+`#EXT-X-KEY` / `#EXT-X-SESSION-KEY`。`SAMPLE-AES*`、CENC、Widevine/FairPlay/PlayReady
+标识会得到明确的 `DRM-protected stream, cannot record` 错误并以非重试的
+`DriverError.PermanentUnit` 结束会话；普通 `AES-128` 同样不支持，但以独立原因拒绝。
+fMP4 初始化分段还会检查 `stsd` 里的 `encv` / `enca` 加密 sample entry。切换前已写入
+的有效录制会保留。这里不做 CDM、许可证申请或解密；ManyVids 的 Agora RTC 链路不适用
+这套 HLS 标签检查。
+
+### ManyVids RTC 适配器
+
+`platform-framework` 注册了 `manyvids` 平台。ManyVids 代理是**独立部署的常驻 Go
+HTTP daemon 容器**（见 [`tools/manyvids-proxy/`](tools/manyvids-proxy/README.md)），
+不在 XhRec 镜像内，也不由 XhRec 启动。daemon 使用 **Agora 官方 Server Gateway
+Go SDK** 接收公开频道媒体，经 ffmpeg 输出标准 MPEG-TS（H.264/AAC）；XhRec 的
+`ManyVidsRtcDriver` 通过 HTTP chunked 拉流，把它作为 `ContinuousDriver` 写成 `.ts`
+原始归档。XhRec 侧只需配置 `proxyBaseUrl`、可选 `apiToken` 等 HTTP 参数（
+`manyvids.json` 或 `XHREC_MANYVIDS_CONFIG`）。连续 RTC 源要求房间通过
+`POST /settings?id=<id>` 允许 `allowedCuts=["RECONNECT"]` 与
+`allowedOutputs=["RAW_ARCHIVE"]`（默认 HLS 要求不会接受连续源）。目前仅支持公开访客
+房间，不处理私有/付费入场。HTTP API、独立 Docker 构建、配置和限制见
+[`tools/manyvids-proxy/README.md`](tools/manyvids-proxy/README.md)。
 
 ### users.txt
 

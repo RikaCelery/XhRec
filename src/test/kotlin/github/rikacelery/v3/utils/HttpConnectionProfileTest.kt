@@ -89,8 +89,6 @@ class HttpConnectionProfileTest {
         }
         val server = Server(body)
         HttpConnectionStats.reset()
-        val oldHosts = CdnSelector.hosts
-        CdnSelector.updateHosts(emptyList())
         val key = "m3u8_profile_${System.nanoTime()}"
         val client = ClientManager.getProxiedClient(key)
 
@@ -106,7 +104,6 @@ class HttpConnectionProfileTest {
             assertEquals(1, server.connections.size, "exactly one pooled connection expected")
         } finally {
             ClientManager.removeClient(key)
-            CdnSelector.updateHosts(oldHosts)
             server.stop()
         }
     }
@@ -117,8 +114,6 @@ class HttpConnectionProfileTest {
             "a configured proxy would bypass the loopback server"
         }
         val server = Server(body)
-        val oldHosts = CdnSelector.hosts
-        CdnSelector.updateHosts(emptyList())
         val key = "m3u8_profile_ab_${System.nanoTime()}"
         val baseline = baselineClient()
         val current = ClientManager.getProxiedClient(key)
@@ -148,7 +143,6 @@ class HttpConnectionProfileTest {
         } finally {
             ClientManager.removeClient(key)
             baseline.close()
-            CdnSelector.updateHosts(oldHosts)
             server.stop()
         }
     }
