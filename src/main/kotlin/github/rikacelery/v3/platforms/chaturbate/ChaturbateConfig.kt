@@ -25,7 +25,7 @@ data class ChaturbateHosts(
 
     companion object {
         val DEFAULT_PLATFORM_HOSTS = listOf("chaturbate.com", "en.chaturbate.com")
-        const val DEFAULT_THUMB_HOST = "roomimg.stream.highwebmedia.com"
+        const val DEFAULT_THUMB_HOST = "thumb.live.mmcdn.com"
 
         val DEFAULT = ChaturbateHosts()
 
