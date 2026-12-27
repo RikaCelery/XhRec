@@ -9,6 +9,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -17,6 +20,7 @@ import kotlinx.serialization.json.longOrNull
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import org.slf4j.LoggerFactory
 
 private val xHamsterHostsJson = Json { encodeDefaults = true }
 private val INTEGER_TEXT = Regex("[0-9]+")
@@ -35,7 +39,9 @@ class XHamsterLiveAdapter(
     thumbUrlBuilder: (String, Long, String) -> String = { host, ts, id ->
         "https://$host/thumbs/$ts/$id"
     },
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val balanceRefreshTtlMs: Long = 60_000
 ) : PlatformAdapter, CdnSelectorProvider, PlatformTools {
     constructor() : this(XHamsterLiveConfig.fromEnvOrFile())
 
@@ -48,6 +54,10 @@ class XHamsterLiveAdapter(
     private val freeAttempts = ConcurrentHashMap<Pair<EpisodeKey, AccountRef>, FreeAttempt>()
     private val freeChoices = ConcurrentHashMap<EpisodeKey, AccountRef>()
     private val pendingQuotes = ConcurrentHashMap<OperationId, Quote>()
+    private val logger = LoggerFactory.getLogger(XHamsterLiveAdapter::class.java)
+    private val balanceRefreshLock = Mutex()
+    private val balanceRefreshedAt = ConcurrentHashMap<String, Long>()
+    @Volatile private var accountSnapshots: List<XHamsterLiveAccount> = config.accounts
 
     override fun validateSourceOptions(options: JsonObject) {
         require(options.keys.all { it == "pkey" }) { "Unknown xhamsterlive source option" }
@@ -557,7 +567,64 @@ class XHamsterLiveAdapter(
         events.updateHosts(next)
     }
 
-    override fun users() = config.accounts.map { PublicAccount(it.userId, it.username, it.coins) }
+    override fun users() = accountSnapshots.map { PublicAccount(it.userId, it.username, it.coins) }
+
+    override val backgroundAccountRefresh: Boolean
+        get() = config.configPath != null && config.accounts.isNotEmpty()
+
+    /**
+     * Refreshes display-only coins from the website using each account cookie. The config file
+     * update is atomic and re-reads the file so unrelated edits are preserved. Payment decisions
+     * continue to read live tokens independently.
+     */
+    override suspend fun refreshUsers(): List<PublicAccount> {
+        val accounts = config.accounts
+        if (accounts.isEmpty()) return emptyList()
+        suspend fun refreshExpired(now: Long): List<PublicAccount> = balanceRefreshLock.withLock {
+            var next = accountSnapshots
+            var changed = false
+            for (account in accounts) {
+                val last = balanceRefreshedAt[account.id]
+                if (last != null && now >= last && now - last < balanceRefreshTtlMs) continue
+                val tokens = try {
+                    apiClient.fetchAccountTokens(account.cookie)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (tokens != null) {
+                    balanceRefreshedAt[account.id] = now
+                    if (next.any { it.id == account.id && it.coins != tokens }) {
+                        next = next.map { if (it.id == account.id) it.copy(coins = tokens) else it }
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                accountSnapshots = next
+                val path = config.configPath
+                if (path != null) {
+                    try {
+                        withContext(ioDispatcher) {
+                            persistXHamsterLiveAccountCoins(path, next.associate { it.id to it.coins })
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.warn("Failed to persist XHammerLive account coins: {}", e.javaClass.simpleName)
+                    }
+                }
+            }
+            accountSnapshots.map { PublicAccount(it.userId, it.username, it.coins) }
+        }
+        val now = clockMs()
+        if (accounts.all { account ->
+                val last = balanceRefreshedAt[account.id]
+                last != null && now >= last && now - last < balanceRefreshTtlMs
+            }) return users()
+        return refreshExpired(now)
+    }
 
     override suspend fun favoriteIds(users: List<Long>) = config.accounts
         .filter { it.userId in users && it.cookie.isNotBlank() }

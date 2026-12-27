@@ -233,7 +233,7 @@ class XHamsterLiveApiClient(
         return try {
             val raw = fetchInitial(cookie).PathSingleOrNull("initial.client.user.tokens") as? JsonPrimitive ?: return null
             if (raw.isString || raw.booleanOrNull != null) return null
-            raw.longOrNull?.takeIf { it > 0 }
+            raw.longOrNull?.takeIf { it >= 0 }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

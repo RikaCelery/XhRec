@@ -7,6 +7,10 @@ interface PlatformTools {
     fun validateHosts(value: JsonObject)
     fun updateHosts(value: JsonObject)
     fun users(): List<PublicAccount>
+    /** Whether [refreshUsers] should also run on the runtime's periodic account refresh task. */
+    val backgroundAccountRefresh: Boolean get() = false
+    /** Refreshes display account snapshots when supported; defaults to the static view. */
+    suspend fun refreshUsers(): List<PublicAccount> = users()
     suspend fun favoriteIds(users: List<Long>): List<Long>
     suspend fun favoriteName(id: Long): String?
 }

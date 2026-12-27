@@ -262,7 +262,7 @@ docker run -d --name xhrec -p 8090:8090 \
 - 顶层 host 覆盖：`platformHosts`、`webSocketHosts`、`hlsMasterHost`、`hlsHosts`、`webHost`、`previewHost`、`thumbHost`；可选，默认值在 `XHamsterLiveHosts`。
 - `streamAuthKey`、`decryptKeys` 覆盖内置推流/解密密钥，请按敏感信息保管。
 - `accounts[].id` 是 `RoomSettings.accounts` 引用的 id；`userId`、`username`、`cookie` 属于该账号。`cookie` 是凭据，不要提交或写进日志。
-- `coins` 只是**展示快照**（供 `/users` 使用），**付款判断从不使用它**；录制器会在付款前用账号 cookie 实时读取 token 余额。
+- `coins` 只是**展示快照**（供 `/users` 使用），**付款判断从不使用它**。运行时会用各账号 cookie 从 `initial.client.user.tokens` 刷新它：启动后立即一次、之后每 5 分钟一次，并在 `/users` 请求时按需刷新（每账号短缓存）。回写只原子更新此文件的 `accounts[].coins`，保留其它字段、cookie 与 POSIX 权限；付款判断仍独立实时读取 token 余额。
 - 路径：默认 `xhamsterlive.json`，或 `XHREC_XHLIVE_CONFIG=/path/to/xhamsterlive.json`。文件缺失表示无账号并使用内置 hosts/密钥。
 - WebUI/API 的 host 覆盖（`POST /config/hosts?platform=xhamsterlive`）持久化在 `rooms.json.hosts`，不写回此文件，并立即生效。
 
@@ -569,7 +569,7 @@ XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**
 
 | 端点 | 参数 | 说明 |
 |---|---|---|
-| `/users` | `platform`（默认 `xhamsterlive`） | 该适配器配置账号的 `userId`、`username`、`coins`（仅展示快照；绝不返回 cookie） |
+| `/users` | `platform`（默认 `xhamsterlive`） | 该适配器配置账号的 `userId`、`username`、`coins`（自动从网站刷新的展示快照，并回写 `xhamsterlive.json`；绝不返回 cookie） |
 | `/favorites/candidates` | `platform`（默认 `xhamsterlive`）、`users`（逗号分隔 id） | 收藏模型解析为名字；`existing` 标记已在 `rooms.json` 中的房间 |
 | `/favorites/import` | POST form `ids`、可选 `platform` | 导入勾选模型为未启用房间 |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | 见上 | 预测、开播时刻与预览数据 |
