@@ -38,8 +38,10 @@ class RecorderRuntime(
     val preview = PreviewComponent(registry, config.tmpDir)
     private val modelDir = File(config.configPath).absoluteFile.parentFile
     private val sampleInterval = tuning.previewSampleInterval
+    private val accountRefreshInterval = tuning.accountRefreshInterval
     private var sampling: Job? = null
     private var previews: Job? = null
+    private var accountRefresh: Job? = null
     val mse = MseStore()
     private val data = DataChannel().apply { installHook(mse) }
     private val readyFiles = Channel<FileReady>(Channel.UNLIMITED)
@@ -95,6 +97,24 @@ class RecorderRuntime(
                 delay(sampleInterval)
             }
         }
+        if (accountRefreshInterval.isPositive()) {
+            accountRefresh = scope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    for (id in registry.ids) {
+                        val tools = registry[id] as? PlatformTools ?: continue
+                        if (!tools.backgroundAccountRefresh) continue
+                        try {
+                            withTimeoutOrNull(30_000) { tools.refreshUsers() }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Keep trying on the next interval; a failed refresh must not stop recording.
+                        }
+                    }
+                    delay(accountRefreshInterval.inWholeMilliseconds)
+                }
+            }
+        }
     }
 
     private val stopLock = Mutex()
@@ -105,6 +125,7 @@ class RecorderRuntime(
         stopped = true
         sampling?.cancelAndJoin()
         previews?.cancelAndJoin()
+        accountRefresh?.cancelAndJoin()
         rooms.close()
         scheduler.close()
         writer.close()

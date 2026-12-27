@@ -2,14 +2,69 @@ package github.rikacelery.v3.platforms.xhamsterlive
 
 import github.rikacelery.v3.platform.AccountRef
 import github.rikacelery.v3.platform.PlatformId
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val XHAMSTERLIVE_PLATFORM_ID = PlatformId("xhamsterlive")
+private val xHamsterLiveAccountsJson = Json { prettyPrint = true }
+
+/**
+ * Updates only account `coins` in a live XHammerLive config file. Other fields, account order,
+ * cookies and unknown keys are preserved; the replacement is atomic and keeps POSIX permissions.
+ */
+internal fun persistXHamsterLiveAccountCoins(path: String, coinsById: Map<String, Long>): Boolean {
+    if (coinsById.isEmpty()) return false
+    val file = File(path)
+    if (!file.isFile) return false
+    val root = Json.parseToJsonElement(file.readText()).jsonObject
+    val accounts = root["accounts"] as? JsonArray ?: return false
+    var changed = false
+    val updated = JsonArray(accounts.map { element ->
+        val account = element as? JsonObject ?: return@map element
+        val id = (account["id"] as? JsonPrimitive)?.contentOrNull ?: return@map element
+        val tokens = coinsById[id] ?: return@map element
+        if ((account["coins"] as? JsonPrimitive)?.longOrNull == tokens) return@map element
+        changed = true
+        JsonObject(account + ("coins" to JsonPrimitive(tokens)))
+    })
+    if (!changed) return false
+    val parent = file.absoluteFile.parentFile.toPath()
+    val permissions = try {
+        PosixFilePermissions.asFileAttribute(Files.getPosixFilePermissions(file.toPath()))
+    } catch (_: Exception) {
+        null
+    }
+    val temp = if (permissions != null) {
+        Files.createTempFile(parent, ".${file.name}.", ".tmp", permissions)
+    } else {
+        Files.createTempFile(parent, ".${file.name}.", ".tmp")
+    }
+    try {
+        val content = xHamsterLiveAccountsJson.encodeToString(
+            JsonObject.serializer(),
+            JsonObject(root + ("accounts" to updated))
+        ) + "\n"
+        Files.writeString(temp, content, StandardCharsets.UTF_8)
+        try {
+            Files.move(temp, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(temp, file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        return true
+    } finally {
+        Files.deleteIfExists(temp)
+    }
+}
 
 @kotlinx.serialization.Serializable
 data class XHamsterLiveHosts(
@@ -143,7 +198,9 @@ data class XHamsterLiveConfig(
     val accounts: List<XHamsterLiveAccount> = emptyList(),
     val spyTokenPollDelay: Duration = 500.milliseconds,
     val spyTokenPollRetryDelay: Duration = 2.seconds,
-    val spyTokenPollAttempts: Int = 4
+    val spyTokenPollAttempts: Int = 4,
+    /** Source file for persisted account display snapshots; null when built in memory. */
+    val configPath: String? = null
 ) {
     companion object {
         private val logger = LoggerFactory.getLogger(XHamsterLiveConfig::class.java)
@@ -151,7 +208,7 @@ data class XHamsterLiveConfig(
         const val DEFAULT_DECRYPT_KEY = "YzWScuyQRGAGcxx1KIJmiQ7BY9Vi35ftwLqUOVO8uoo="
         val DEFAULT_DECRYPT_KEYS: Map<String, String> = mapOf(DEFAULT_PKEY to DEFAULT_DECRYPT_KEY)
 
-        fun fromJson(json: JsonObject): XHamsterLiveConfig {
+        fun fromJson(json: JsonObject, configPath: String? = null): XHamsterLiveConfig {
             val hosts = XHamsterLiveHosts.fromJson(json)
             val pkey = (json["streamAuthKey"] as? JsonPrimitive)?.contentOrNull
                 ?.takeIf(String::isNotBlank) ?: DEFAULT_PKEY
@@ -171,7 +228,8 @@ data class XHamsterLiveConfig(
                 hosts = hosts,
                 streamAuthKey = pkey,
                 decryptKeys = keys,
-                accounts = accounts
+                accounts = accounts,
+                configPath = configPath
             )
         }
 
@@ -179,12 +237,13 @@ data class XHamsterLiveConfig(
             path: String = System.getenv("XHREC_XHLIVE_CONFIG")?.takeIf(String::isNotBlank) ?: "xhamsterlive.json"
         ): XHamsterLiveConfig {
             val file = File(path)
-            if (!file.exists()) return XHamsterLiveConfig()
+            val absolutePath = file.absolutePath
+            if (!file.exists()) return XHamsterLiveConfig(configPath = absolutePath)
             return try {
-                fromJson(Json.parseToJsonElement(file.readText()).jsonObject)
+                fromJson(Json.parseToJsonElement(file.readText()).jsonObject, configPath = absolutePath)
             } catch (e: Exception) {
                 logger.warn("Failed to load xhamsterlive config from {}: {}", path, e.javaClass.simpleName)
-                XHamsterLiveConfig()
+                XHamsterLiveConfig(configPath = absolutePath)
             }
         }
     }

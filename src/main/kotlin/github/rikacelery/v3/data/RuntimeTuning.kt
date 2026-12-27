@@ -42,6 +42,8 @@ data class RuntimeTuning(
     val downloaderRetryBackoff: Duration = 500.milliseconds,
     val spendMeterInterval: Duration = 1.minutes,
     val paymentRetryInterval: Duration = 5.minutes,
+    /** How often platform account display snapshots (for example XHammerLive coins) are refreshed. */
+    val accountRefreshInterval: Duration = 5.minutes,
     /** Budget for authorization/CSRF/one paid request/token polling, independent of playlistFetchTimeout. */
     val paymentFlowTimeout: Duration = 180.seconds
 )

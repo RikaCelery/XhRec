@@ -329,8 +329,11 @@ budgets. There is no `maxSpyRate` and no per-account budget.
   secrets.
 - `accounts[].id` is the id referenced by `RoomSettings.accounts`; `userId`, `username`, `cookie`
   belong to that account. `cookie` is a credential and must never be committed or pasted into logs.
-- `coins` is only a **display snapshot** (used by `/users`); **payments never use it**. The recorder
-  reads the live token balance with the account cookie when deciding whether an account can pay.
+- `coins` is only a **display snapshot** (used by `/users`); **payments never use it**. The runtime
+  refreshes it from `initial.client.user.tokens` with each account cookie at startup, every five
+  minutes, and on `/users` (with a short per-account cache). Updates atomically rewrite only
+  `accounts[].coins` in this file, preserving other fields, cookies, and POSIX permissions. Payment
+  decisions continue to read the live token balance independently.
 - Path: `xhamsterlive.json` by default, or `XHREC_XHLIVE_CONFIG=/path/to/xhamsterlive.json`.
   A missing file means no accounts and built-in hosts/keys.
 - The WebUI/API host override (`POST /config/hosts?platform=xhamsterlive`) is persisted in
@@ -876,7 +879,7 @@ text. `payment` (when present) is the view described under
 
 | Endpoint | Parameters | Description |
 |---|---|---|
-| `/users` | `platform` (default `xhamsterlive`) | Configured accounts exposed by that adapter: `userId`, `username`, `coins` (display snapshot only; cookies never returned) |
+| `/users` | `platform` (default `xhamsterlive`) | Configured accounts exposed by that adapter: `userId`, `username`, `coins` (refreshed display snapshot, persisted to `xhamsterlive.json`; cookies never returned) |
 | `/favorites/candidates` | `platform` (default `xhamsterlive`), `users` (comma-separated ids) | Favorited models resolved to names; `existing` marks rooms already in `rooms.json` |
 | `/favorites/import` | POST form `ids`, optional `platform` | Import picked models as unarmed rooms |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | see above | Prediction, schedule and preview data |

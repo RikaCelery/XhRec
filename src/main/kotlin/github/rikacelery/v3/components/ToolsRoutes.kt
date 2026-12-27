@@ -79,8 +79,9 @@ fun Route.toolsRoutes(runtime: RecorderRuntime) {
         call.respondText("Hosts config updated")
     }
     get("/users") {
+        val accounts = select(call)?.second?.refreshUsers().orEmpty()
         call.respond(buildJsonArray {
-            select(call)?.second?.users()?.forEach { account ->
+            accounts.forEach { account ->
                 add(buildJsonObject {
                     put("userId", account.userId)
                     put("username", account.username)
