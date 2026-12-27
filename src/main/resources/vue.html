@@ -454,8 +454,8 @@
                                             class="object-cover rounded shadow-sm border border-slate-200"
                                             @click="deactivateVideo(room.id)">
                                         </video>
-                                        <img v-else-if="imagePreview && previewCount(room.id) > 0"
-                                            :src="latestPreviewUrl(room.id)"
+                                        <img v-else-if="imagePreview && hasPreviewImage(room.id)"
+                                            :src="latestPreviewUrl(room)"
                                             :style="{ height: previewHeight + 'px', width: (previewHeight * 1.6) + 'px' }"
                                             class="object-cover rounded shadow-sm border border-slate-200 cursor-pointer"
                                             :title="$t('Click to watch live')"
@@ -471,11 +471,11 @@
                                     <!-- A public room that is not being recorded yet still has a snapshot:
                                          show it, but no video — nothing feeds the preview pipeline until a
                                          session runs, so click-to-watch would open a stream with no data. -->
-                                    <img v-else-if="imagePreview && isPreviewable(room) && previewCount(room.id) > 0"
-                                        :src="latestPreviewUrl(room.id)"
+                                    <img v-else-if="imagePreview && isPreviewable(room) && hasPreviewImage(room.id)"
+                                        :src="latestPreviewUrl(room)"
                                         :style="{ height: previewHeight + 'px', width: (previewHeight * 1.6) + 'px' }"
                                         class="object-cover rounded shadow-sm border border-slate-200"
-                                        :title="$t('Snapshot preview — recording has not started')"
+                                        :title="previewIsAvatar(room) ? $t('Avatar — offline') : $t('Snapshot preview — recording has not started')"
                                         @mouseenter="beginScrub(room.id)"
                                         @mousemove="moveScrub($event, room.id)" />
                                     <div v-else
@@ -1191,6 +1191,7 @@
                             'Preview size': '预览大小', 'Power Off Server': '关闭服务器',
                             'Click to watch live': '点击观看直播',
                             'Snapshot preview — recording has not started': '快照预览 —— 尚未开始录制',
+                            'Avatar — offline': '头像 —— 未开播',
                             'days of records': '天记录', 'days forecast': '天预测', 'next': '未来',
                             'Public': '公开', 'Ticket': '开票', 'Private': '私密', 'P2P': 'P2P',
                             'Closed': '未开播', 'Forecast': '预测',
@@ -1939,9 +1940,8 @@
                     if (this.imagePreview) this.refreshPreviewMeta();
                     else this.scrub = null;
                 },
-                // One small JSON per recording room per minute: it carries the newest sample's slot
-                // (so the <img> URL changes exactly when the backend has something new) and the grid
-                // geometry the scrubber indexes into.
+                // One small JSON per previewable room per minute: it carries the newest sample's
+                // slot (or the cached offline avatar version), and the grid geometry for scrubbing.
                 async refreshPreviewMeta() {
                     if (!this.imagePreview) return;
                     for (const room of this.roomDisplay) {
@@ -1956,25 +1956,39 @@
                         }
                     }
                 },
-                // Mirrors PreviewComponent's sampling targets: recording rooms, plus armed rooms the
-                // platform shows as public. Anything else has no snapshot to ask for.
+                // Recording rooms and XHammerLive's offline avatars have images. Other platforms
+                // still rely on a live public snapshot while a room is armed.
                 isPreviewable(room) {
-                    return (room.roomStatus === 'public' || room.roomStatus === 'live') &&
-                        (room.sessionStatus === 'Recording' || room.listening);
+                    if (room.sessionStatus === 'Recording') return true;
+                    if (room.platform === 'xhamsterlive') return true;
+                    return (room.roomStatus === 'public' || room.roomStatus === 'live') && room.listening;
                 },
                 previewCount(roomId) {
                     return this.previewMeta[roomId]?.count || 0;
                 },
-                previewVersion(roomId) {
-                    const samples = this.previewMeta[roomId]?.samples;
-                    return samples && samples.length ? samples[samples.length - 1].at : 0;
+                hasPreviewImage(roomId) {
+                    const meta = this.previewMeta[roomId];
+                    return !!meta && ((meta.count || 0) > 0 || meta.avatar === true);
                 },
-                latestPreviewUrl(roomId) {
+                previewIsAvatar(room) {
+                    if (room.sessionStatus === 'Recording') return false;
+                    if (room.roomStatus === 'public' || room.roomStatus === 'live') return false;
+                    return this.previewMeta[room.id]?.avatar === true;
+                },
+                previewVersion(roomId) {
+                    const meta = this.previewMeta[roomId];
+                    const samples = meta?.samples;
+                    const sampleAt = samples && samples.length ? samples[samples.length - 1].at : 0;
+                    return Math.max(sampleAt, meta?.avatarAt || 0);
+                },
+                latestPreviewUrl(room) {
                     // The version makes the browser refetch when the backend stores a new sample and
                     // reuse its cache otherwise.
-                    return this.mediaUrl(`/preview/latest?id=${roomId}&v=${this.previewVersion(roomId)}`);
+                    const avatar = this.previewIsAvatar(room) ? '&avatar=1' : '';
+                    return this.mediaUrl(`/preview/latest?id=${room.id}${avatar}&v=${this.previewVersion(room.id)}`);
                 },
                 beginScrub(roomId) {
+                    if (!(this.previewMeta[roomId]?.count > 0)) return;
                     this.scrub = { roomId, index: 0 };
                 },
                 moveScrub(event, roomId) {

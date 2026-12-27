@@ -18,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Base64
 import javax.imageio.ImageIO
 import kotlin.test.*
 
@@ -82,7 +83,7 @@ class HistoryRoutesTest {
     }
 
     @Test
-    fun `preview latest detects PNG and WebP content types and collect normalizes ARGB PNG to JPEG`() = testApplication {
+    fun `preview latest detects PNG and WebP content types and collect preserves the native PNG`() = testApplication {
         val pngBytes = ByteArrayOutputStream().also { out ->
             val argb = BufferedImage(16, 9, BufferedImage.TYPE_INT_ARGB)
             ImageIO.write(argb, "png", out)
@@ -118,13 +119,131 @@ class HistoryRoutesTest {
             assertEquals(HttpStatusCode.OK, webpRes.status)
             assertEquals(ContentType("image", "webp"), webpRes.contentType())
 
-            // collect() converts ARGB PNG into valid RGB JPEG so sprite & latest work cleanly.
+            // collect() keeps the original PNG sample; latest serves it without conversion.
             nextBytes = pngBytes
             runtime.preview.collect(listOf(room))
             val collected = client.get("/preview/latest?id=${added.roomId}&token=test")
             assertEquals(HttpStatusCode.OK, collected.status)
-            assertEquals(ContentType.Image.JPEG, collected.contentType())
-            assertNotNull(ImageIO.read(collected.readRawBytes().inputStream()))
+            assertEquals(ContentType.Image.PNG, collected.contentType())
+            assertContentEquals(pngBytes, collected.readRawBytes())
+            val sprite = client.get("/preview/sprite?id=${added.roomId}&token=test")
+            assertEquals(HttpStatusCode.OK, sprite.status)
+            assertEquals(ContentType.Image.JPEG, sprite.contentType())
+            assertNotNull(ImageIO.read(sprite.readRawBytes().inputStream()))
+        } finally {
+            runtime.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `offline XHammer avatar is served as cached WebP when no live samples exist`() = testApplication {
+        val webp = Base64.getDecoder().decode(
+            "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
+        )
+        var avatarFetches = 0
+        val adapter = object : PlatformAdapter {
+            override val id = PlatformId("xhamsterlive")
+            override val channels = ChannelResolver { ChannelRef(ChannelKey(id, it), it) }
+            override val media = MediaSourceResolver { error("unused") }
+            override val previews = PreviewProvider { null }
+            override val avatars = AvatarProvider { avatarFetches++; webp }
+        }
+        val config = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path, "test")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope)
+        runtime.start()
+        try {
+            application { HttpServerComponent(config, runtime).installApplication(this) }
+            val added = runtime.requests.request<RoomAddedResponse>(AddRoom(adapter.id, "214193862"))
+            val index = Json.parseToJsonElement(client.get("/preview/index?id=${added.roomId}&token=test").bodyAsText()).jsonObject
+            assertEquals(0, index.getValue("count").jsonPrimitive.int)
+            assertTrue(index.getValue("avatar").jsonPrimitive.boolean)
+            assertTrue(index.getValue("avatarAt").jsonPrimitive.long > 0L)
+
+            val latest = client.get("/preview/latest?id=${added.roomId}&token=test")
+            assertEquals(HttpStatusCode.OK, latest.status)
+            assertEquals(ContentType("image", "webp"), latest.contentType())
+            assertContentEquals(webp, latest.readRawBytes())
+            assertContentEquals(webp, client.get("/preview/latest?id=${added.roomId}&token=test").readRawBytes())
+            assertEquals(1, avatarFetches, "avatar should be fetched once and then served from disk")
+        } finally {
+            runtime.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `collect decodes and preserves a WebP platform snapshot with the Java WebP plugin`() = testApplication {
+        val webp = Base64.getDecoder().decode(
+            "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
+        )
+        val adapter = object : PlatformAdapter {
+            override val id = PlatformId("xhamsterlive")
+            override val channels = ChannelResolver { ChannelRef(ChannelKey(id, it), it) }
+            override val media = MediaSourceResolver { error("unused") }
+            override val previews = PreviewProvider { webp }
+        }
+        val config = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path, "test")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope)
+        runtime.start()
+        try {
+            application { HttpServerComponent(config, runtime).installApplication(this) }
+            val added = runtime.requests.request<RoomAddedResponse>(AddRoom(adapter.id, "214193862"))
+            val room = runtime.requests.request<List<Room>>(GetRooms).single()
+            runtime.preview.collect(listOf(room))
+            val index = Json.parseToJsonElement(client.get("/preview/index?id=${added.roomId}&token=test").bodyAsText()).jsonObject
+            assertEquals(1, index.getValue("count").jsonPrimitive.int)
+            val latest = client.get("/preview/latest?id=${added.roomId}&token=test")
+            assertEquals(HttpStatusCode.OK, latest.status)
+            assertEquals(ContentType("image", "webp"), latest.contentType())
+            assertContentEquals(webp, latest.readRawBytes())
+            val sprite = client.get("/preview/sprite?id=${added.roomId}&token=test")
+            assertEquals(HttpStatusCode.OK, sprite.status)
+            assertEquals(ContentType.Image.JPEG, sprite.contentType())
+            assertNotNull(ImageIO.read(sprite.readRawBytes().inputStream()))
+        } finally {
+            runtime.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `prefer avatar serves the offline avatar even when a recent live sample exists`() = testApplication {
+        val webp = Base64.getDecoder().decode(
+            "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA="
+        )
+        val png = ByteArrayOutputStream().also { out ->
+            ImageIO.write(BufferedImage(16, 9, BufferedImage.TYPE_INT_RGB), "png", out)
+        }.toByteArray()
+        val adapter = object : PlatformAdapter {
+            override val id = PlatformId("xhamsterlive")
+            override val channels = ChannelResolver { ChannelRef(ChannelKey(id, it), it) }
+            override val media = MediaSourceResolver { error("unused") }
+            override val previews = PreviewProvider { png }
+            override val avatars = AvatarProvider { webp }
+        }
+        val config = SystemConfig(dir, dir, 0, false, File(dir, "rooms.json").path, "test")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope)
+        runtime.start()
+        try {
+            application { HttpServerComponent(config, runtime).installApplication(this) }
+            val added = runtime.requests.request<RoomAddedResponse>(AddRoom(adapter.id, "214193862"))
+            val room = runtime.requests.request<List<Room>>(GetRooms).single()
+            runtime.preview.collect(listOf(room))
+            val index = Json.parseToJsonElement(client.get("/preview/index?id=${added.roomId}&token=test").bodyAsText()).jsonObject
+            assertEquals(1, index.getValue("count").jsonPrimitive.int)
+            assertTrue(index.getValue("avatar").jsonPrimitive.boolean)
+            val avatar = client.get("/preview/latest?id=${added.roomId}&avatar=1&token=test")
+            assertEquals(HttpStatusCode.OK, avatar.status)
+            assertEquals(ContentType("image", "webp"), avatar.contentType())
+            assertContentEquals(webp, avatar.readRawBytes())
+            val sample = client.get("/preview/latest?id=${added.roomId}&token=test")
+            assertEquals(HttpStatusCode.OK, sample.status)
+            assertEquals(ContentType.Image.PNG, sample.contentType())
+            assertContentEquals(png, sample.readRawBytes())
         } finally {
             runtime.stop()
             scope.cancel()

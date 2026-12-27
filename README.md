@@ -879,6 +879,8 @@ text. `payment` (when present) is the view described under
 | `/favorites/import` | POST form `ids`, optional `platform` | Import picked models as unarmed rooms |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | see above | Prediction, schedule and preview data |
 
+Preview sampling: the background sampler checks armed, publicly-live rooms once per minute and stores one platform snapshot per five-minute slot; `/preview/index` keeps the latest 24 samples (two hours) for sprite scrubbing and files older than 24 hours are removed from disk. Samples keep their native format (WebP/PNG/JPEG; WebP is decoded with the Java ImageIO WebP plugin, and only the sprite atlas is encoded as JPEG). For XHammerLive rooms without live samples, the cam API provides an avatar (`avatarUrlThumb` first, then `previewUrl*` fallbacks), cached on demand for 24 hours and exposed as `avatar`/`avatarAt` in `/preview/index`; `avatar=1` makes `/preview/latest` prefer the native avatar, and the WebUI shows avatars for offline rooms when image preview is enabled.
+
 There is no `list.conf`/`users.txt`/`xhrec.json` API or file reader in 2.x. Host overrides use
 `/config/hosts` and are stored in `rooms.json`; log level and masking are also stored in
 `rooms.json`.

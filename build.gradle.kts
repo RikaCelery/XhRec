@@ -41,6 +41,7 @@ dependencies {
     implementation("io.github.nomisrev:kotlinx-serialization-jsonpath:1.0.0")
     implementation("org.jsoup:jsoup:1.23.2")
     implementation("commons-cli:commons-cli:1.11.0")
+    implementation("com.twelvemonkeys.imageio:imageio-webp:3.15.3")
 
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")

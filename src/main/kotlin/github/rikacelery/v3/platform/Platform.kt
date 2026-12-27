@@ -13,6 +13,8 @@ interface PlatformAdapter {
     val access: AccessPlanner? get() = null
     val grants: GrantExecutor? get() = null
     val previews: PreviewProvider? get() = null
+    /** Static avatar/fallback illustration used when no live preview sample exists. */
+    val avatars: AvatarProvider? get() = null
     fun validatePolicy(policy: JsonObject) {
         require(policy.isEmpty()) { "Unsupported access policy" }
     }
@@ -26,6 +28,7 @@ interface PlatformAdapter {
     fun revokeRoom(channel: ChannelKey) {}
 }
 fun interface PreviewProvider { suspend fun snapshot(channel: ChannelKey): ByteArray? }
+fun interface AvatarProvider { suspend fun avatar(channel: ChannelKey): ByteArray? }
 fun interface ChannelResolver { suspend fun resolve(input: String): ChannelRef }
 fun interface BroadcastMonitor { suspend fun read(channel: ChannelKey): BroadcastObservation }
 fun interface PlatformEventSource { fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation> }

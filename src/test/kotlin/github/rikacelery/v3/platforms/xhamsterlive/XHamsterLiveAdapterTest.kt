@@ -273,6 +273,42 @@ class XHamsterLiveAdapterTest {
     }
 
     @Test
+    fun `avatar provider prefers avatar thumbnails and falls back to the static preview`() = runTest {
+        val webp = byteArrayOf('R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte())
+        val requests = mutableListOf<String>()
+        val a = adapter { req ->
+            requests.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/api/front/v2/models/77/cam" -> jsonResponse(
+                    """{"user":{"user":{"avatarUrlThumb":"https://static.example/avatar-thumb.webp","previewUrl":"https://static.example/preview.webp"}}}"""
+                )
+                "/avatar-thumb.webp" -> respond(webp, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "image/webp"))
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "77")
+        assertContentEquals(webp, assertNotNull(a.avatars).avatar(ch))
+        assertTrue(requests.any { it == "/avatar-thumb.webp" })
+        assertFalse(requests.any { it == "/preview.webp" })
+        a.close()
+
+        val fallbackRequests = mutableListOf<String>()
+        val fallback = adapter { req ->
+            fallbackRequests.add(req.url.encodedPath)
+            when (req.url.encodedPath) {
+                "/api/front/v2/models/78/cam" -> jsonResponse(
+                    """{"user":{"user":{"avatarUrlThumb":"","avatarUrl":"","previewUrlThumbBig":"https://static.example/preview.webp"}}}"""
+                )
+                "/preview.webp" -> respond(webp, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "image/webp"))
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        assertContentEquals(webp, assertNotNull(fallback.avatars).avatar(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "78")))
+        assertTrue(fallbackRequests.any { it == "/preview.webp" })
+        fallback.close()
+    }
+
+    @Test
     fun `event source parses broadcastChanged modelStatusChanged and broadcastStopped`() {
         val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
         val tracker = EpisodeTracker()
