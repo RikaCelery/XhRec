@@ -278,7 +278,7 @@ Example:
 
 | Field | Default | Notes |
 |---|---|---|
-| `quality` | `"highest"` | Quality preference passed to the adapter (`highest`, `240p`, `720p`, `1080p`, etc.) |
+| `quality` | `"highest"` | Quality preference passed to the adapter (`highest`, `160p`, `240p`, `360p`, `480p`, `540p`, `720p`, `720p60`, `960p`, `1080p`, `1080p60`, `2560p60`). Exact variants win; otherwise the nearest platform variant is used. |
 | `timeLimit` | `0` | Milliseconds; `0` = unlimited. `/limit` takes seconds and stores the millisecond value |
 | `sizeLimitBytes` | `0` | Bytes; `0` = unlimited. `/add` and `/sizelimit` accept strings such as `500M` |
 | `requirements.allowedCuts` | `["COMPLETE_UNIT"]` | `COMPLETE_UNIT` for HLS/XHamsterLive/Chaturbate recordings; continuous sources such as ManyVids need `["RECONNECT"]` |

@@ -28,6 +28,24 @@ class ChaturbateHlsTest {
     }
 
     @Test
+    fun `selectVariant resolves 360p 540p and 960p presets exactly`() {
+        val masterText = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360,FRAME-RATE=30.000
+            https://edge.example/live/360p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1100000,RESOLUTION=960x540,FRAME-RATE=30.000
+            https://edge.example/live/540p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x960,FRAME-RATE=30.000
+            https://edge.example/live/960p.m3u8
+        """.trimIndent()
+        val master = ChaturbateHls.parseMaster(masterText, "https://edge.example/live/playlist.m3u8")
+        assertEquals("360p", ChaturbateHls.selectVariant(master, "360p")?.name)
+        assertEquals("540p", ChaturbateHls.selectVariant(master, "540p")?.name)
+        assertEquals("960p", ChaturbateHls.selectVariant(master, "960p")?.name)
+        assertEquals("https://edge.example/live/540p.m3u8", ChaturbateHls.selectVariant(master, "540p")?.url)
+    }
+
+    @Test
     fun `parseMedia parses fMP4 CMAF playlist ignores LL-HLS parts and tracks mid-playlist init`() {
         val playlist = """
             #EXTM3U

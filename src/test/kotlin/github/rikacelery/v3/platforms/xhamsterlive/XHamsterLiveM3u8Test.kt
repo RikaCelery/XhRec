@@ -60,6 +60,24 @@ class XHamsterLiveM3u8Test {
     }
 
     @Test
+    fun `selectVariant resolves 360p 540p and 960p presets exactly`() {
+        val masterText = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360,FRAME-RATE=30.000
+            https://cdn.example/360p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1100000,RESOLUTION=960x540,FRAME-RATE=30.000
+            https://cdn.example/540p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x960,FRAME-RATE=30.000
+            https://cdn.example/960p.m3u8
+        """.trimIndent()
+        val master = XHamsterLiveM3u8.parseMaster(masterText)
+        assertEquals("360p", XHamsterLiveM3u8.selectVariant(master, "360p")?.name)
+        assertEquals("540p", XHamsterLiveM3u8.selectVariant(master, "540p")?.name)
+        assertEquals("960p", XHamsterLiveM3u8.selectVariant(master, "960p")?.name)
+        assertEquals("https://cdn.example/540p.m3u8", XHamsterLiveM3u8.selectVariant(master, "540p")?.url)
+    }
+
+    @Test
     fun `parseMedia decrypts mouflon uris resolves relative paths and reads endlist`() {
         val plain1 = "QdsH2dA1G46tXepO"
         val enc1 = MouflonDecrypter.encode(plain1, key).reversed()
