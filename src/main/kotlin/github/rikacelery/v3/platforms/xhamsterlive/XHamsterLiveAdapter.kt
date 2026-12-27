@@ -531,6 +531,10 @@ class XHamsterLiveAdapter(
         apiClient.fetchThumbnail(snapshotTs, modelId)
     }
 
+    override val avatars: AvatarProvider = AvatarProvider { channel ->
+        apiClient.fetchAvatar(channel.nativeId)
+    }
+
     override val events = XHamsterLiveEventSource(
         hosts = config.hosts, apiClient = apiClient, episodeTracker = episodeTracker, versionGen = versionGen,
         httpClientProvider = httpClientProvider, wsUrlBuilder = wsUrlBuilder, ioDispatcher = ioDispatcher

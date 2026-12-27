@@ -443,7 +443,7 @@ ManyVids 使用独立部署的 **manyvids-proxy** daemon（Go + Agora Server SDK
 
 ### 控制台
 
-`https://localhost:8090` 提供内置 WebUI：管理房间、查看直播状态、录制会话与支付状态、控制录制/限额、导入收藏、查看指标、切换日志脱敏。控制台来自内置 `vue.html`，没有独立前端构建。
+`https://localhost:8090` 提供内置 WebUI：管理房间、查看直播状态、录制会话与支付状态、控制录制/限额、导入收藏、查看指标、切换日志脱敏。房间列表支持按平台、直播状态（`roomStatus`）、录制状态（`sessionStatus`）、是否监听（`listening`）组合筛选，带清除筛选与显示计数，选择保存在浏览器 `localStorage`。控制台来自内置 `vue.html`，没有独立前端构建。
 
 XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**、**Free spy**、**Paid ticket**、**Paid autogroup**（按分钟群秀）、**Paid private**，以及 `Max ticket rate`、`Max group minute rate`，有支付 operation 时还显示支付状态面板。工具栏的硬币按钮打开全局 24h 预算对话框（`spend24h`、`cap`、按 kind 分项），通过 `POST /spend/cap` 保存。Chaturbate 房间保留 **Public shows**、**Private shows**、**Group shows**（`recordPrivate`/`recordGroup`）；ManyVids 只有 **Public shows**。
 
@@ -573,6 +573,8 @@ XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**
 | `/favorites/candidates` | `platform`（默认 `xhamsterlive`）、`users`（逗号分隔 id） | 收藏模型解析为名字；`existing` 标记已在 `rooms.json` 中的房间 |
 | `/favorites/import` | POST form `ids`、可选 `platform` | 导入勾选模型为未启用房间 |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | 见上 | 预测、开播时刻与预览数据 |
+
+预览采样：后台对已启用且正在公开直播的房间每分钟检查一次，每个 5 分钟槽保存一张平台截图；`/preview/index` 最多保留最近 24 个采样（2 小时）用于 sprite 拖动预览，磁盘上超过 24 小时的文件会清理。样本保留平台原始格式（WebP/PNG/JPEG，WebP 由 Java ImageIO WebP 插件解码；只有 sprite 拼图输出 JPEG）。XHammerLive 房间从 cam API 读取头像（优先 `avatarUrlThumb`，退化到 `previewUrl*`），按需缓存 24 小时并在 `/preview/index` 中返回 `avatar`/`avatarAt`；Chaturbate 离线回退尝试房间图接口 `/ri/<slug>.jpg`（返回可用图片才显示，否则保持占位）。`avatar=1` 让 `/preview/latest` 优先返回原头像/离线图，`avatar=0` 禁止回退、只返回采样或实时截图（WebUI 对直播/录制房间使用此模式），WebUI 开启图片预览时仅离线房间使用 `avatar=1`。
 
 2.x 没有 `list.conf`/`users.txt`/`xhrec.json` 读取器或 API。host 覆盖走 `/config/hosts` 并存 `rooms.json`；日志等级与脱敏也存 `rooms.json`。
 

@@ -716,8 +716,10 @@ Docker image and limits.
 
 `https://localhost:8090` serves the built-in WebUI: manage rooms, view live status, recording
 sessions and payment status, control recordings and limits, import favorites, inspect metrics and
-toggle log masking. The dashboard is served from the bundled `vue.html`; there is no separate
-frontend build step.
+toggle log masking. The room list can be filtered by platform, live status (`roomStatus`), record
+state (`sessionStatus`), and listening/armed state (`listening`); the filters combine, show a
+visible/total count, can be cleared, and persist in browser `localStorage`. The dashboard is served
+from the bundled `vue.html`; there is no separate frontend build step.
 
 For XHamsterLive rooms the settings dialog shows five recording switches — **Public shows**,
 **Free spy**, **Paid ticket**, **Paid autogroup** (per-minute group), **Paid private** — plus
@@ -878,6 +880,8 @@ text. `payment` (when present) is the view described under
 | `/favorites/candidates` | `platform` (default `xhamsterlive`), `users` (comma-separated ids) | Favorited models resolved to names; `existing` marks rooms already in `rooms.json` |
 | `/favorites/import` | POST form `ids`, optional `platform` | Import picked models as unarmed rooms |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | see above | Prediction, schedule and preview data |
+
+Preview sampling: the background sampler checks armed, publicly-live rooms once per minute and stores one platform snapshot per five-minute slot; `/preview/index` keeps the latest 24 samples (two hours) for sprite scrubbing and files older than 24 hours are removed from disk. Samples keep their native format (WebP/PNG/JPEG; WebP is decoded with the Java ImageIO WebP plugin, and only the sprite atlas is encoded as JPEG). For XHammerLive rooms, the cam API provides an avatar (`avatarUrlThumb` first, then `previewUrl*` fallbacks), cached on demand for 24 hours and exposed as `avatar`/`avatarAt` in `/preview/index`; Chaturbate's offline fallback tries its room image endpoint `/ri/<slug>.jpg` (shown only when it returns a usable image, otherwise the placeholder remains). `avatar=1` makes `/preview/latest` prefer the native avatar/offline image, while `avatar=0` forbids fallback and returns only a sample or live snapshot (the WebUI uses this mode for live/recording rooms). With image preview enabled, the WebUI uses `avatar=1` and shows offline images only for offline rooms.
 
 There is no `list.conf`/`users.txt`/`xhrec.json` API or file reader in 2.x. Host overrides use
 `/config/hosts` and are stored in `rooms.json`; log level and masking are also stored in

@@ -139,6 +139,15 @@ class ChaturbateAdapter(
         apiClient.fetchThumbnail(channel.nativeId)
     }
 
+    /**
+     * Chaturbate's room image endpoint is also the practical offline fallback: it does not
+     * require a live HLS context. If the room has no servable image the request simply yields
+     * null and the WebUI keeps its placeholder.
+     */
+    override val avatars: AvatarProvider = AvatarProvider { channel ->
+        apiClient.fetchThumbnail(channel.nativeId)
+    }
+
     override suspend fun close() {
         statusByChannel.clear()
         unusedContexts.clear()

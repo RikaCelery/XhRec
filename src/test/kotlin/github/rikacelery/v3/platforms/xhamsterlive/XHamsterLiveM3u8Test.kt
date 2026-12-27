@@ -16,6 +16,29 @@ class XHamsterLiveM3u8Test {
     }
 
     @Test
+    fun `mouflon decrypter accepts an unpadded reversed token from the live service`() {
+        // The live service emits 22-char reversed tokens (16-byte plaintext encoded without '=').
+        // Encoding plaintext then stripping the two '=' yields exactly that 22-char shape.
+        for (plain in listOf("QdsH2dA1G46tXepO", "iRAiezcS7w4MfUvZ")) {
+            val unpaddedEncoded = MouflonDecrypter.encode(plain, key).trimEnd('=')
+            assertEquals(22, unpaddedEncoded.length)
+            assertEquals(plain, MouflonDecrypter.decode(unpaddedEncoded, key))
+        }
+        val plain = "QdsH2dA1G46tXepO"
+        val token = MouflonDecrypter.encode(plain, key).trimEnd('=').reversed()
+        val playlist = """
+            #EXTM3U
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-MOUFLON:URI:https://cdn.example/hls/42/seg_101_${token}_1779960801.mp4
+        """.trimIndent()
+        val parsed = XHamsterLiveM3u8.parseMedia(playlist, key)
+        assertEquals(
+            listOf("https://cdn.example/hls/42/seg_101_${plain}_1779960801.mp4"),
+            parsed.segments.map { it.url }
+        )
+    }
+
+    @Test
     fun `parseMaster extracts psch keys and selectVariant respects quality rules`() {
         val masterText = """
             #EXTM3U

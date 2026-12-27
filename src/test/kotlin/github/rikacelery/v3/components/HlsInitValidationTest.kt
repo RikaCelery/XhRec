@@ -84,6 +84,7 @@ class HlsInitValidationTest {
         writer: List<WriterHook> = emptyList(),
         batchSize: Int = 8,
         session: SessionKey = this@HlsInitValidationTest.session,
+        previous: WriteCheckpoint? = null,
     ): SessionResult {
         val channel = DataChannel()
         attachCapture(channel)
@@ -105,7 +106,7 @@ class HlsInitValidationTest {
                     timeline, "mp4", validator
                 ),
                 NegotiatedCapabilities(CutPrecision.COMPLETE_UNIT, OutputMode.INDEPENDENT, true),
-                null, SessionComponent.Control()
+                previous, SessionComponent.Control()
             ) {}
         } finally {
             writerComponent.stop()
@@ -504,6 +505,49 @@ class HlsInitValidationTest {
         assertEquals(listOf("A", "m1", "B", "m2", "m3"), data.map { it.data.decodeToString() })
         assertEquals(2, messages.count { it is StreamStart })
         assertEquals(2, messages.count { it is StreamEnd })
+    }
+
+    @Test
+    fun `CDN mirror and signed-query changes for the same init path do not rotate files`() = runTest {
+        val first = "https://media-hls.doppiocdn.org/b-hls/room/init_abc.mp4?token=old"
+        val second = "https://media-hls.doppiocdn.net/b-hls/room/init_abc.mp4?token=new"
+        val driver = object : Driver() {
+            override suspend fun readWindow(after: MediaPosition?) =
+                MediaWindow(listOf(unit(1, first), unit(2, second)), ended = true)
+        }
+        val result = record(driver, drmValidator)
+        assertNull(result.failure)
+        assertEquals(listOf(first + "m1m2"), contents())
+        assertEquals(listOf(EndReason.StreamEnd), events.filterIsInstance<FileReady>().map { it.reason })
+        val data = messages.filterIsInstance<StreamData>()
+        assertEquals(listOf(true, false, false), data.map { it.initialization })
+        assertEquals(1, messages.count { it is StreamStart })
+        assertEquals(1, messages.count { it is StreamEnd })
+    }
+
+    @Test
+    fun `a restarted live sequence behind the old checkpoint restarts after the stall grace period`() = runTest {
+        val previousPosition = MediaPosition(timeline, "200")
+        val previous = WriteCheckpoint(FileKey(session, 0), 1, previousPosition)
+        var reads = 0
+        val driver = object : Driver() {
+            override val positioning = github.rikacelery.v3.platforms.xhamsterlive.XHamsterLivePositioning
+            override suspend fun readWindow(after: MediaPosition?): MediaWindow {
+                reads++
+                // The origin restarted numbering at 107..109 while the persisted checkpoint says 200.
+                return MediaWindow(listOf(107, 108, 109).map { unit(it, "I") }, ended = reads >= 5)
+            }
+        }
+        val result = record(
+            driver,
+            tuning = tuning.copy(sessionStallTimeout = 30.milliseconds, playlistPollInterval = 10.milliseconds),
+            previous = previous
+        )
+        assertNull(result.failure)
+        assertEquals(listOf("Im107m108m109"), contents())
+        assertEquals(listOf(EndReason.StreamEnd), events.filterIsInstance<FileReady>().map { it.reason })
+        assertEquals(1, messages.count { it is StreamStart })
+        assertEquals(listOf(true, false, false, false), messages.filterIsInstance<StreamData>().map { it.initialization })
     }
 
     @Test

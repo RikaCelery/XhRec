@@ -11,6 +11,7 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
@@ -30,7 +31,9 @@ class XHamsterLiveEventSource(
     private val versionGen: AtomicLong,
     private val httpClientProvider: HttpClientProvider = DefaultHttpClientProvider,
     private val wsUrlBuilder: (String) -> String = { host -> "wss://$host/connection/websocket" },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Pace subscribe frames: the server silently drops a fast burst beyond its per-connection budget. */
+    private val subscribeChannelDelayMs: Long = 25
 ) : PlatformEventSource {
     private val failover = HostFailover(hosts.webSocketHosts)
     fun updateHosts(next: XHamsterLiveHosts) = failover.updateHosts(next.webSocketHosts)
@@ -46,10 +49,11 @@ class XHamsterLiveEventSource(
         try {
             client.webSocket(wsUrlBuilder(host)) {
                 send(Frame.Text("""{"connect":{"token":"$token","name":"js"},"id":${seq.incrementAndGet()}}"""))
-                for (channel in channels) {
+                for ((index, channel) in channels.withIndex()) {
                     for (topic in STATUS_TOPICS) {
                         send(Frame.Text("""{"subscribe":{"channel":"$topic@${channel.nativeId}"},"id":${seq.incrementAndGet()}}"""))
                     }
+                    if (index < channels.size - 1 && subscribeChannelDelayMs > 0) delay(subscribeChannelDelayMs)
                 }
                 for (frame in incoming) {
                     frames++

@@ -476,13 +476,16 @@ class ChaturbateAdapterTest {
                     if (hasCookie) jsonResponse("""{"room_status":"private","hls_source":"https://edge.example/priv.m3u8"}""")
                     else jsonResponse("""{"room_status":"public","hls_source":"https://edge.example/pub.m3u8"}""")
                 }
-                req.url.encodedPath.endsWith("/ri/alice.jpg") ->
+                req.url.host == "thumb.live.mmcdn.com" && req.url.encodedPath.endsWith("/ri/alice.jpg") ->
                     respond(jpeg, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "image/jpeg"))
                 else -> respond("", HttpStatusCode.NotFound)
             }
         }
         val ch = ChannelKey(CHATURBATE_PLATFORM_ID, "alice")
         val ep = EpisodeKey(ch, "public-1")
+
+        // The offline avatar path fetches the room image directly without asking for a live context.
+        assertContentEquals(jpeg, assertNotNull(a.avatars).avatar(ch))
 
         assertIs<AccessDecision.Reuse>(a.access.plan(AccessRequest(ch, ep, emptySet(), 1, 1, accessKind = "public")))
         assertIs<AccessDecision.Denied>(

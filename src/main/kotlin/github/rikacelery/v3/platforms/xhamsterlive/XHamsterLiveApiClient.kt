@@ -329,6 +329,54 @@ class XHamsterLiveApiClient(
         return response.body<ByteArray>().takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * XHammerLive's cam payload exposes avatar/preview images for offline rooms. Prefer the
+     * avatar thumbnail, then the full avatar, then the model's static preview image. URLs are
+     * returned by the platform's own API and were absolute static-proxy.strpst.com URLs in the
+     * live responses; relative forms are resolved defensively.
+     */
+    suspend fun fetchAvatar(modelId: String): ByteArray? {
+        val cam = try {
+            fetchCamInfo(modelId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        val user = cam["user"]?.jsonObject?.get("user")?.jsonObject ?: return null
+        val fields = listOf(
+            "avatarUrlThumb", "avatarUrl", "avatarUrlOriginal",
+            "previewUrlThumbBig", "previewUrlThumbSmall", "previewUrl"
+        )
+        val origin = baseUrlBuilder(hosts.platformHosts.first()).trimEnd('/')
+        for (field in fields) {
+            val raw = (user[field] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (raw.isEmpty()) continue
+            val url = when {
+                raw.startsWith("https://", ignoreCase = true) -> raw
+                raw.startsWith("//") -> "https:$raw"
+                raw.startsWith("/") -> origin + raw
+                else -> continue
+            }
+            try {
+                val response = thumbClient.get(url) {
+                    header(HttpHeaders.UserAgent, BROWSER_UA)
+                    header(HttpHeaders.Accept, "image/avif,image/webp,image/*,*/*;q=0.8")
+                    header(HttpHeaders.Referrer, "https://${hosts.webHost}/")
+                }
+                if (response.status.value in 200..299) {
+                    val bytes = response.body<ByteArray>()
+                    if (bytes.isNotEmpty()) return bytes
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Try the next image field; an empty/rejected avatar is common on offline rooms.
+            }
+        }
+        return null
+    }
+
     fun close() {
         if (paidClient.isInitialized()) paidClient.value.close()
         httpClientProvider.evict(apiKey)

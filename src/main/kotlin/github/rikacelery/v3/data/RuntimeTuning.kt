@@ -7,6 +7,8 @@ import kotlin.time.Duration.Companion.seconds
 
 data class RuntimeTuning(
     val roomPollInterval: Duration = 5.minutes,
+    /** Concurrent broadcast-status reads; large catalogs otherwise time out in the queue. */
+    val roomStatusPollConcurrency: Int = 8,
     val roomRefreshDebounce: Duration = 1500.milliseconds,
     val roomStatusRefreshWindow: Duration = 2.seconds,
     val webSocketReconnectInitial: Duration = 1.seconds,

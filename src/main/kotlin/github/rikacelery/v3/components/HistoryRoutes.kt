@@ -135,7 +135,12 @@ fun Route.historyRoutes(runtime: RecorderRuntime) {
     }
     get("/preview/latest") {
         val room = call.historyRoom(runtime) ?: return@get
-        val bytes = runtime.preview.latest(room) ?: return@get call.respond(HttpStatusCode.NotFound)
+        val avatarMode = call.request.queryParameters["avatar"]
+        val bytes = runtime.preview.latest(
+            room,
+            preferAvatar = avatarMode == "1",
+            allowAvatarFallback = avatarMode != "0"
+        ) ?: return@get call.respond(HttpStatusCode.NotFound)
         call.response.header(HttpHeaders.CacheControl, "no-cache")
         call.respondBytes(bytes, detectImageContentType(bytes))
     }
@@ -148,11 +153,14 @@ fun Route.historyRoutes(runtime: RecorderRuntime) {
     get("/preview/index") {
         val room = call.historyRoom(runtime) ?: return@get
         val timestamps = runtime.preview.index(room)
-        if (timestamps.isEmpty()) return@get call.respond(HttpStatusCode.NotFound)
+        val avatarAt = runtime.preview.avatarAt(room)
+        if (timestamps.isEmpty() && avatarAt == null) return@get call.respond(HttpStatusCode.NotFound)
         call.response.header(HttpHeaders.CacheControl, "no-cache")
         call.respond(buildJsonObject {
             put("roomId", room.id)
             put("count", timestamps.size)
+            put("avatar", avatarAt != null)
+            put("avatarAt", avatarAt ?: 0L)
             put("columns", 6)
             put("rows", 4)
             put("cellWidth", 320)

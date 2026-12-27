@@ -5,6 +5,8 @@ import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import github.rikacelery.v3.utils.LogLevels
@@ -28,6 +30,7 @@ class RoomComponent(
     private val revisions = mutableMapOf<Long, Long>()
     private val workJob = SupervisorJob(scope.coroutineContext[Job])
     private val workScope = CoroutineScope(scope.coroutineContext + workJob)
+    private val pollGate = Semaphore(tuning.roomStatusPollConcurrency.coerceAtLeast(1))
     private val polls = mutableMapOf<Long, Job>()
     private val live = LiveEventSource(registry, workScope, tuning, events) { tell(Observed(it, null)) }
     @Volatile private var stopping = false
@@ -96,7 +99,11 @@ class RoomComponent(
         val revision = revisions[room.id] ?: 0L
         polls[room.id] = workScope.launch {
             try {
-                val observation = withTimeout(tuning.playlistFetchTimeout) { monitor.read(room.channel.key) }
+                // Queue before starting the per-request timeout. The old per-room burst queued
+                // behind the HTTP dispatcher and timed out while it had not even been sent.
+                val observation = pollGate.withPermit {
+                    withTimeout(tuning.playlistFetchTimeout) { monitor.read(room.channel.key) }
+                }
                 if (observation.channel == room.channel.key) tell(Observed(observation, revision, room.id))
             } catch (e: Exception) {
                 if (e is CancellationException && !isActive) return@launch
