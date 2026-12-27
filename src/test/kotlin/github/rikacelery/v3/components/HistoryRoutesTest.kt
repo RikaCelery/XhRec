@@ -232,10 +232,17 @@ class HistoryRoutesTest {
             application { HttpServerComponent(config, runtime).installApplication(this) }
             val added = runtime.requests.request<RoomAddedResponse>(AddRoom(adapter.id, "214193862"))
             val room = runtime.requests.request<List<Room>>(GetRooms).single()
-            runtime.preview.collect(listOf(room))
             val index = Json.parseToJsonElement(client.get("/preview/index?id=${added.roomId}&token=test").bodyAsText()).jsonObject
-            assertEquals(1, index.getValue("count").jsonPrimitive.int)
+            assertEquals(0, index.getValue("count").jsonPrimitive.int)
             assertTrue(index.getValue("avatar").jsonPrimitive.boolean)
+            // A live/recording request (avatar=0) must use the live snapshot, never the cached avatar.
+            val liveOnly = client.get("/preview/latest?id=${added.roomId}&avatar=0&token=test")
+            assertEquals(HttpStatusCode.OK, liveOnly.status)
+            assertEquals(ContentType.Image.PNG, liveOnly.contentType())
+            assertContentEquals(png, liveOnly.readRawBytes())
+            runtime.preview.collect(listOf(room))
+            val collectedIndex = Json.parseToJsonElement(client.get("/preview/index?id=${added.roomId}&token=test").bodyAsText()).jsonObject
+            assertEquals(1, collectedIndex.getValue("count").jsonPrimitive.int)
             val avatar = client.get("/preview/latest?id=${added.roomId}&avatar=1&token=test")
             assertEquals(HttpStatusCode.OK, avatar.status)
             assertEquals(ContentType("image", "webp"), avatar.contentType())

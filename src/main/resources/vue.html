@@ -1983,8 +1983,9 @@
                 },
                 latestPreviewUrl(room) {
                     // The version makes the browser refetch when the backend stores a new sample and
-                    // reuse its cache otherwise.
-                    const avatar = this.previewIsAvatar(room) ? '&avatar=1' : '';
+                    // reuse its cache otherwise. Live/recording rooms pass avatar=0 so the backend
+                    // never substitutes a cached avatar when the live snapshot is temporarily absent.
+                    const avatar = this.previewIsAvatar(room) ? '&avatar=1' : '&avatar=0';
                     return this.mediaUrl(`/preview/latest?id=${room.id}${avatar}&v=${this.previewVersion(room.id)}`);
                 },
                 beginScrub(roomId) {

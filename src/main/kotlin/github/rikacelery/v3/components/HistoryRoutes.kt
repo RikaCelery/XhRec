@@ -135,8 +135,12 @@ fun Route.historyRoutes(runtime: RecorderRuntime) {
     }
     get("/preview/latest") {
         val room = call.historyRoom(runtime) ?: return@get
-        val preferAvatar = call.request.queryParameters["avatar"] == "1"
-        val bytes = runtime.preview.latest(room, preferAvatar = preferAvatar) ?: return@get call.respond(HttpStatusCode.NotFound)
+        val avatarMode = call.request.queryParameters["avatar"]
+        val bytes = runtime.preview.latest(
+            room,
+            preferAvatar = avatarMode == "1",
+            allowAvatarFallback = avatarMode != "0"
+        ) ?: return@get call.respond(HttpStatusCode.NotFound)
         call.response.header(HttpHeaders.CacheControl, "no-cache")
         call.respondBytes(bytes, detectImageContentType(bytes))
     }

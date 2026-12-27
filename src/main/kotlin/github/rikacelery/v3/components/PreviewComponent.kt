@@ -158,15 +158,18 @@ class PreviewComponent(private val registry: PlatformRegistry, tmpDir: File) {
     internal suspend fun avatarAt(room: Room): Long? =
         if (ensureAvatar(room) != null) avatarFile(room).lastModified().takeIf { it > 0 } else null
 
-    suspend fun latest(room: Room, preferAvatar: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun latest(
+        room: Room,
+        preferAvatar: Boolean = false,
+        allowAvatarFallback: Boolean = true
+    ): ByteArray? = withContext(Dispatchers.IO) {
         try {
             if (preferAvatar) {
                 freshAvatar(room) ?: ensureAvatar(room) ?: samples(room).lastOrNull()?.readBytes() ?: snapshot(room)
             } else {
                 samples(room).lastOrNull()?.readBytes()
-                    ?: freshAvatar(room)
                     ?: snapshot(room)
-                    ?: ensureAvatar(room)
+                    ?: if (allowAvatarFallback) freshAvatar(room) ?: ensureAvatar(room) else null
             }
         } catch (e: CancellationException) {
             throw e
