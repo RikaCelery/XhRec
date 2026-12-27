@@ -443,7 +443,7 @@ ManyVids 使用独立部署的 **manyvids-proxy** daemon（Go + Agora Server SDK
 
 ### 控制台
 
-`https://localhost:8090` 提供内置 WebUI：管理房间、查看直播状态、录制会话与支付状态、控制录制/限额、导入收藏、查看指标、切换日志脱敏。控制台来自内置 `vue.html`，没有独立前端构建。
+`https://localhost:8090` 提供内置 WebUI：管理房间、查看直播状态、录制会话与支付状态、控制录制/限额、导入收藏、查看指标、切换日志脱敏。房间列表支持按平台、直播状态（`roomStatus`）、录制状态（`sessionStatus`）、是否监听（`listening`）组合筛选，带清除筛选与显示计数，选择保存在浏览器 `localStorage`。控制台来自内置 `vue.html`，没有独立前端构建。
 
 XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**、**Free spy**、**Paid ticket**、**Paid autogroup**（按分钟群秀）、**Paid private**，以及 `Max ticket rate`、`Max group minute rate`，有支付 operation 时还显示支付状态面板。工具栏的硬币按钮打开全局 24h 预算对话框（`spend24h`、`cap`、按 kind 分项），通过 `POST /spend/cap` 保存。Chaturbate 房间保留 **Public shows**、**Private shows**、**Group shows**（`recordPrivate`/`recordGroup`）；ManyVids 只有 **Public shows**。
 

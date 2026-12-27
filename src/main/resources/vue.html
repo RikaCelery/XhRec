@@ -350,6 +350,39 @@
         </div>
 
         <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+            <div class="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center gap-2 text-xs bg-slate-50/60 dark:bg-slate-800/40">
+                <span class="text-slate-500 font-semibold uppercase tracking-wide text-[10px] mr-1">
+                    <i class="fa-solid fa-filter mr-1"></i>{{ $t('Filters') }}
+                </span>
+                <select v-model="filterPlatform" @change="onRoomFilterChange()" :aria-label="$t('Filter by platform')"
+                    class="py-1 pl-2 pr-6 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <option value="">{{ $t('All platforms') }}</option>
+                    <option v-for="p in filterPlatformOptions" :key="p" :value="p">{{ p }}</option>
+                </select>
+                <select v-model="filterRoomStatus" @change="onRoomFilterChange()" :aria-label="$t('Filter by live status')"
+                    class="py-1 pl-2 pr-6 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <option value="">{{ $t('All live statuses') }}</option>
+                    <option v-for="s in filterRoomStatusOptions" :key="s" :value="s">{{ s }}</option>
+                </select>
+                <select v-model="filterSessionStatus" @change="onRoomFilterChange()" :aria-label="$t('Filter by record state')"
+                    class="py-1 pl-2 pr-6 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <option value="">{{ $t('All record states') }}</option>
+                    <option v-for="s in filterSessionStatusOptions" :key="s" :value="s">{{ s === 'idle' ? $t('Idle') : $t(s) }}</option>
+                </select>
+                <select v-model="filterListening" @change="onRoomFilterChange()" :aria-label="$t('Filter by listening')"
+                    class="py-1 pl-2 pr-6 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <option value="">{{ $t('Any listening') }}</option>
+                    <option value="yes">{{ $t('Listening only') }}</option>
+                    <option value="no">{{ $t('Not listening only') }}</option>
+                </select>
+                <button v-if="hasActiveFilters" @click="clearRoomFilters()"
+                    class="px-2 py-1 rounded bg-slate-200 text-slate-600 hover:bg-slate-300 transition-colors">
+                    <i class="fa-solid fa-xmark mr-1"></i>{{ $t('Clear filters') }}
+                </button>
+                <span class="ml-auto text-slate-500 font-mono text-[11px]">
+                    {{ $t('Showing') }} {{ visibleRoomCount }} / {{ totalRoomCount }}
+                </span>
+            </div>
             <div class="overflow-x-auto">
                 <table class="w-full text-xs text-left">
                     <thead
@@ -1130,6 +1163,10 @@
                     addInput: "",
                     addQuality: "highest",
                     sort: { "Room": 1, "Status": 1 },
+                    filterPlatform: "",
+                    filterRoomStatus: "",
+                    filterSessionStatus: "",
+                    filterListening: "",
                     roomInfo: {},
                     settingsRoom: null, // room whose settings dialog is open
                     settingsTime: 0,    // time limit shown in that dialog (seconds, 0 = unlimited)
@@ -1192,6 +1229,12 @@
                             'Click to watch live': '点击观看直播',
                             'Snapshot preview — recording has not started': '快照预览 —— 尚未开始录制',
                             'Avatar — offline': '头像 —— 未开播',
+                            'Filters': '筛选', 'Filter by platform': '按平台筛选', 'All platforms': '全部平台',
+                            'Filter by live status': '按直播状态筛选', 'All live statuses': '全部直播状态',
+                            'Filter by record state': '按录制状态筛选', 'All record states': '全部录制状态',
+                            'Filter by listening': '按监听状态筛选', 'Any listening': '监听：全部',
+                            'Listening only': '仅监听中', 'Not listening only': '仅未监听',
+                            'Clear filters': '清除筛选', 'Showing': '显示', 'Idle': '未运行',
                             'days of records': '天记录', 'days forecast': '天预测', 'next': '未来',
                             'Public': '公开', 'Ticket': '开票', 'Private': '私密', 'P2P': 'P2P',
                             'Closed': '未开播', 'Forecast': '预测',
@@ -1328,8 +1371,48 @@
                     const pad = (v) => String(v).padStart(2, '0');
                     return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
                 },
+                filterPlatformOptions() {
+                    const values = new Set((this.platforms || []).filter(Boolean));
+                    for (const room of Object.values(this.roomInfo)) if (room.platform) values.add(room.platform);
+                    if (this.filterPlatform) values.add(this.filterPlatform);
+                    return [...values].sort();
+                },
+                filterRoomStatusOptions() {
+                    const values = new Set(Object.values(this.roomInfo).map(r => r.roomStatus || 'unknown'));
+                    if (this.filterRoomStatus) values.add(this.filterRoomStatus);
+                    const order = ['public', 'private', 'groupShow', 'offline', 'unknown'];
+                    return [...values].sort((a, b) => {
+                        const ia = order.indexOf(a), ib = order.indexOf(b);
+                        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+                    });
+                },
+                filterSessionStatusOptions() {
+                    const values = new Set(Object.values(this.roomInfo).map(r => r.sessionStatus || 'idle'));
+                    if (this.filterSessionStatus) values.add(this.filterSessionStatus);
+                    const order = ['Recording', 'Fetching', 'Listening', 'Stopping', 'Failed', 'idle'];
+                    return [...values].sort((a, b) => {
+                        const ia = order.indexOf(a), ib = order.indexOf(b);
+                        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+                    });
+                },
+                totalRoomCount() {
+                    return Object.keys(this.roomInfo).length;
+                },
+                visibleRoomCount() {
+                    return this.roomDisplay.length;
+                },
+                hasActiveFilters() {
+                    return !!(this.filterPlatform || this.filterRoomStatus || this.filterSessionStatus || this.filterListening);
+                },
                 roomDisplay() {
-                    const list = Object.values(this.roomInfo);
+                    const list = Object.values(this.roomInfo).filter(room => {
+                        if (this.filterPlatform && room.platform !== this.filterPlatform) return false;
+                        if (this.filterRoomStatus && (room.roomStatus || 'unknown') !== this.filterRoomStatus) return false;
+                        if (this.filterSessionStatus && (room.sessionStatus || 'idle') !== this.filterSessionStatus) return false;
+                        if (this.filterListening === 'yes' && !room.listening) return false;
+                        if (this.filterListening === 'no' && room.listening) return false;
+                        return true;
+                    });
                     return [...list].sort((a, b) => {
                         // Status priority: Recording > Fetching > Listening > Offline/Other
                         if (this.sort["Status"]) {
@@ -1397,6 +1480,34 @@
                     this.darkMode = !this.darkMode;
                     document.documentElement.classList.toggle('dark', this.darkMode);
                     localStorage.setItem('xhrec-dark', this.darkMode ? '1' : '0');
+                },
+                restoreRoomFilters() {
+                    try {
+                        const saved = JSON.parse(localStorage.getItem('xhrec-room-filters') || '{}');
+                        for (const key of ['filterPlatform', 'filterRoomStatus', 'filterSessionStatus', 'filterListening']) {
+                            if (typeof saved[key] === 'string') this[key] = saved[key];
+                        }
+                    } catch (_) {}
+                },
+                saveRoomFilters() {
+                    localStorage.setItem('xhrec-room-filters', JSON.stringify({
+                        filterPlatform: this.filterPlatform,
+                        filterRoomStatus: this.filterRoomStatus,
+                        filterSessionStatus: this.filterSessionStatus,
+                        filterListening: this.filterListening,
+                    }));
+                },
+                onRoomFilterChange() {
+                    this.saveRoomFilters();
+                    if (this.imagePreview) this.refreshPreviewMeta();
+                },
+                async clearRoomFilters() {
+                    this.filterPlatform = '';
+                    this.filterRoomStatus = '';
+                    this.filterSessionStatus = '';
+                    this.filterListening = '';
+                    this.saveRoomFilters();
+                    if (this.imagePreview) await this.refreshPreviewMeta();
                 },
                 async toggleMask() {
                     try {
@@ -2039,6 +2150,7 @@
                 const savedLocale = localStorage.getItem('xhrec-locale');
                 this.locale = savedLocale || (navigator.language?.startsWith('zh') ? 'zh-CN' : 'en');
                 document.documentElement.lang = this.locale;
+                this.restoreRoomFilters();
 
                 try {
                     const response = await api('/platforms');

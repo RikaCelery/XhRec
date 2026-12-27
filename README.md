@@ -716,8 +716,10 @@ Docker image and limits.
 
 `https://localhost:8090` serves the built-in WebUI: manage rooms, view live status, recording
 sessions and payment status, control recordings and limits, import favorites, inspect metrics and
-toggle log masking. The dashboard is served from the bundled `vue.html`; there is no separate
-frontend build step.
+toggle log masking. The room list can be filtered by platform, live status (`roomStatus`), record
+state (`sessionStatus`), and listening/armed state (`listening`); the filters combine, show a
+visible/total count, can be cleared, and persist in browser `localStorage`. The dashboard is served
+from the bundled `vue.html`; there is no separate frontend build step.
 
 For XHamsterLive rooms the settings dialog shows five recording switches — **Public shows**,
 **Free spy**, **Paid ticket**, **Paid autogroup** (per-minute group), **Paid private** — plus
