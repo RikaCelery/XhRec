@@ -280,7 +280,7 @@
 
                 <select v-model="addQuality"
                     class="py-1.5 px-3 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer">
-                    <option v-for="q in ['highest','160p','240p','480p','720p','720p60','1080p','1080p60','2560p60']"
+                    <option v-for="q in qualityOptions"
                         :key="q" :value="q">{{q}}</option>
                 </select>
 
@@ -529,7 +529,7 @@
                                     <select @change="ev => setQuality(ev.target.value, room.id)" :value="room.quality"
                                         class="text-xs py-0.5 px-1 border border-slate-200 rounded bg-white focus:outline-none focus:border-indigo-500 w-24">
                                         <option
-                                            v-for="q in ['highest','160p','240p','480p','720p','720p60','540p','960p','1080p','1080p60','2560p60']"
+                                            v-for="q in qualityOptions"
                                             :key="q">{{q}}</option>
                                     </select>
                                     <span v-if="room.sessionStatus==='Recording' && room.sessionQuality"
@@ -1162,6 +1162,7 @@
                     platform: '',
                     addInput: "",
                     addQuality: "highest",
+                    qualityOptions: ['highest','160p','240p','360p','480p','540p','720p','720p60','960p','1080p','1080p60','2560p60'],
                     sort: { "Room": 1, "Status": 1 },
                     filterPlatform: "",
                     filterRoomStatus: "",

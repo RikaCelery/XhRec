@@ -219,7 +219,7 @@ docker run -d --name xhrec -p 8090:8090 \
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `quality` | `"highest"` | 传给适配器的画质偏好（`highest`、`240p`、`720p`、`1080p` 等） |
+| `quality` | `"highest"` | 传给适配器的画质偏好（`highest`、`160p`、`240p`、`360p`、`480p`、`540p`、`720p`、`720p60`、`960p`、`1080p`、`1080p60`、`2560p60`）。优先精确匹配平台档位，否则选择最接近的平台档位。 |
 | `timeLimit` | `0` | 毫秒；`0` = 不限。`/limit` 接收秒并转换为毫秒存储 |
 | `sizeLimitBytes` | `0` | 字节；`0` = 不限。`/add` 与 `/sizelimit` 接受 `500M` 等字符串 |
 | `requirements.allowedCuts` | `["COMPLETE_UNIT"]` | HLS/XHamsterLive/Chaturbate 使用 `COMPLETE_UNIT`；ManyVids 等连续源需要 `["RECONNECT"]` |
