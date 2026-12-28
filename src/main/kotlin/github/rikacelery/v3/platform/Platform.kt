@@ -12,6 +12,11 @@ interface PlatformAdapter {
     val broadcasts: BroadcastMonitor? get() = null
     val access: AccessPlanner? get() = null
     val grants: GrantExecutor? get() = null
+    /** Account refs used when a room has no explicit account selection. */
+    fun defaultAccounts(): Set<AccountRef> = emptySet()
+    /** Explicit room accounts win; otherwise inherit the adapter default. */
+    fun effectiveAccounts(selected: Set<AccountRef>): Set<AccountRef> =
+        selected.ifEmpty { defaultAccounts() }
     val previews: PreviewProvider? get() = null
     /** Static avatar/fallback illustration used when no live preview sample exists. */
     val avatars: AvatarProvider? get() = null

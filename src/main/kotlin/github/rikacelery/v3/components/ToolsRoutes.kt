@@ -87,6 +87,7 @@ fun Route.toolsRoutes(runtime: RecorderRuntime) {
                     put("userId", account.userId)
                     put("username", account.username)
                     put("coins", account.coins)
+                    put("default", account.default)
                 })
             }
         })

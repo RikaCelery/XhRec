@@ -943,10 +943,14 @@
                         <input type="checkbox" :value="a.id" v-model="settingsSelectedAccounts"
                             @change="setRoomAccounts()" class="accent-indigo-600">
                         <span class="text-slate-700 dark:text-slate-200">{{ a.username || a.id }}</span>
+                        <span v-if="a.default"
+                            class="px-1 py-0.5 rounded bg-indigo-50 text-indigo-600 dark:bg-indigo-900/40 dark:text-indigo-300 text-[10px]">{{ $t('Default') }}</span>
                         <span class="ml-auto font-mono text-slate-400">{{ a.id }} · {{ a.coins }} <i class="fa-solid fa-coins text-amber-500"></i></span>
                     </label>
                 </div>
-                <p v-if="settingsSelectedAccounts.length === 0"
+                <p v-if="settingsSelectedAccounts.length === 0 && settingsAccounts.some(a => a.default)"
+                    class="mt-1 text-[10px] text-slate-500">{{ $t('No room-specific account selected — default account(s) will be used.') }}</p>
+                <p v-else-if="settingsSelectedAccounts.length === 0"
                     class="mt-1 text-[10px] text-amber-600">{{ $t('No account selected — private/group and paid recording will not run.') }}</p>
             </div>
 
@@ -1356,10 +1360,12 @@
                             'Private recording off': '已关闭私密录制',
                             'No free spy access': '无免费偷窥额度',
                             'No account selected': '未选择账号',
-                            'Exclusive private show (P2P) cannot be recorded': '专属私密秀（P2P）无法录制',
+                            'P2P private show does not allow spy recording': 'P2P 私密秀不允许 spy 录制',
                             'Room accounts': '房间账号',
+                            'Default': '默认账号',
                             'Select accounts for private/group recording and paid actions in this room.': '选择此房间可用于私密/群秀录制及付费操作的账号。',
                             'No platform accounts configured': '未配置该平台账号',
+                            'No room-specific account selected — default account(s) will be used.': '此房间未单独选择账号 —— 将使用默认账号。',
                             'No account selected — private/group and paid recording will not run.': '未选择账号 —— 私密/群秀和付费录制不会运行。',
                             'Not recordable': '暂时无法录制',
                             'ML Prediction': '机器学习预测', 'ML Model Status': '模型状态',
@@ -1797,7 +1803,7 @@
                         private_filter_off: 'Private recording off',
                         no_free_spy: 'No free spy access',
                         no_account: 'No account selected',
-                        p2p_show_unsupported: 'Exclusive private show (P2P) cannot be recorded',
+                        p2p_show_unsupported: 'P2P private show does not allow spy recording',
                         preconfig_failed: 'Not recordable',
                     };
                     const label = keys[hint.code] ? this.$t(keys[hint.code]) : hint.code;

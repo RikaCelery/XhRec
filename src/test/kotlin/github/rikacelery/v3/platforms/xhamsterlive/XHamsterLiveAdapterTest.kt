@@ -65,6 +65,22 @@ class XHamsterLiveAdapterTest {
     ) = XHamsterLiveAdapter(config = config, httpClientProvider = mockProvider(handler))
 
     @Test
+    fun `default accounts prefer explicit flags and fall back to the sole configured account`() {
+        val only = XHamsterLiveAdapter(XHamsterLiveConfig(accounts = listOf(account)))
+        assertEquals(setOf(account.ref()), only.defaultAccounts())
+        assertEquals(setOf(account.ref()), only.effectiveAccounts(emptySet()))
+
+        val flagged = XHamsterLiveAccount("backup", 100L, "backup", "cookie")
+        val multiple = XHamsterLiveAdapter(XHamsterLiveConfig(accounts = listOf(account, flagged.copy(default = true))))
+        assertEquals(setOf(flagged.ref()), multiple.defaultAccounts())
+        assertEquals(setOf(account.ref()), multiple.effectiveAccounts(setOf(account.ref())))
+
+        val unflagged = XHamsterLiveAdapter(XHamsterLiveConfig(accounts = listOf(account, flagged)))
+        assertEquals(emptySet(), unflagged.defaultAccounts())
+        assertEquals(emptySet(), unflagged.effectiveAccounts(emptySet()))
+    }
+
+    @Test
     fun `favorites use selected account and updated host without leaking cookies into name lookup`() = runTest {
         val account = XHamsterLiveAccount("local", 42, "alice", "private-cookie")
         val provider = mockProvider { request ->
@@ -203,7 +219,7 @@ class XHamsterLiveAdapterTest {
         repeat(2) { index ->
             val observation = a.broadcasts.read(ch)
             assertEquals(LiveState.LIVE, observation.state)
-            assertTrue(XHamsterLiveStatus.isRtc(observation.accessKind!!), "status ${observation.accessKind}")
+            assertTrue(XHamsterLiveStatus.isP2p(observation.accessKind!!), "status ${observation.accessKind}")
             val decision = a.access.plan(AccessRequest(
                 ch, observation.episode!!, setOf(account.ref()), 1, 1,
                 policy = policy, accessKind = observation.accessKind

@@ -67,10 +67,11 @@ class ToolsRoutesTest {
         try {
             application { HttpServerComponent(config, runtime).installApplication(this) }
             val users = client.get("/users?token=test").bodyAsText()
-            assertEquals(setOf("id", "userId", "username", "coins"),
+            assertEquals(setOf("id", "userId", "username", "coins", "default"),
                 Json.parseToJsonElement(users).jsonArray.single().jsonObject.keys)
             assertEquals("internal",
                 Json.parseToJsonElement(users).jsonArray.single().jsonObject.getValue("id").jsonPrimitive.content)
+            assertTrue(Json.parseToJsonElement(users).jsonArray.single().jsonObject.getValue("default").jsonPrimitive.boolean)
             val hosts = client.submitForm("/config/hosts?token=test", parameters {
                 append("thumbHost", "cdn.example")
             })

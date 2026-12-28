@@ -96,7 +96,7 @@ private val dashboardPage by lazy {
 private fun Room.limitMillis() = if (settings.timeLimit == Duration.INFINITE) 0L else settings.timeLimit.inWholeMilliseconds
 
 internal fun RoomSession?.liveStatus() = when (this?.status) {
-    LiveState.LIVE -> if (accessKind in XHamsterLiveStatus.RTC_VARIANTS) "private" else accessKind ?: "live"
+    LiveState.LIVE -> if (accessKind in XHamsterLiveStatus.P2P_VARIANTS) "private" else accessKind ?: "live"
     LiveState.OFFLINE, LiveState.ENDED -> "offline"
     else -> "unknown"
 }

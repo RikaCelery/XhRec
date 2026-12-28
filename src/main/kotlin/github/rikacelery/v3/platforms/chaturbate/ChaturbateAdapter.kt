@@ -36,6 +36,8 @@ class ChaturbateAdapter(
     private val unusedContexts = ConcurrentHashMap<ChannelKey, ChaturbateRoomContext>()
     private val grantedContexts = ConcurrentHashMap<GrantRef, Pair<String, ChaturbateRoomContext>>()
 
+    override fun defaultAccounts(): Set<AccountRef> = ChaturbateConfig.defaultAccountRefs(config.accounts)
+
     override val events: PlatformEventSource? = null
     override val grants: GrantExecutor? = null
 
