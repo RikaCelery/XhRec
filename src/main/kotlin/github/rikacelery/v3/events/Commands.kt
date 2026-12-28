@@ -41,6 +41,7 @@ data class RestartRoom(val roomId: Long) : Request
 data class SetRoomPolicyFlag(val roomId: Long, val key: String, val enabled: Boolean) : Request
 data class RemoveRoom(val roomId: Long) : Request
 data class SetRoomSettings(val roomId: Long, val settings: github.rikacelery.v3.data.RoomSettings) : Request
+data class SetRoomAccounts(val roomId: Long, val accountIds: Set<String>) : Request
 data class SetRoomRateCap(val roomId: Long, val kind: String, val value: Long) : Request
 data class SetHosts(val platform: github.rikacelery.v3.platform.PlatformId, val hosts: kotlinx.serialization.json.JsonObject) : Request
 data object GetMaskStatus : Request

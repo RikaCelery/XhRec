@@ -9,6 +9,16 @@ import kotlin.test.assertTrue
 
 class ScheduleHistoryTest {
     @Test
+    fun `exclusive private p2p statuses are recorded as open p2p not closed`() {
+        val history = ScheduleHistory()
+        for (status in listOf("p2p", "p2pVoice")) {
+            val code = history.code(status)
+            assertEquals(ScheduleHistory.CODE_P2P, code, status)
+            assertTrue(history.isOpen(code), status)
+        }
+    }
+
+    @Test
     fun occupancySurvivesRestartAndExcludesUnknownSlots(@TempDir dir: File) = runTest {
         val path = File(dir, "predictions.json").path
         val store = PredictionStore(path, this)

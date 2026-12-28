@@ -932,6 +932,28 @@
                 </label>
             </div>
 
+            <div v-if="settingsRoom.platform === 'xhamsterlive' || settingsAccounts.length > 0"
+                class="mb-5">
+                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">{{ $t('Room accounts') }}</div>
+                <p class="text-[10px] text-slate-400 mb-2">{{ $t('Select accounts for private/group recording and paid actions in this room.') }}</p>
+                <div v-if="settingsAccounts.length === 0" class="text-xs text-slate-400 mb-1">{{ $t('No platform accounts configured') }}</div>
+                <div v-else class="flex flex-col gap-1">
+                    <label v-for="a in settingsAccounts" :key="a.id"
+                        class="flex items-center gap-2 px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 cursor-pointer text-xs">
+                        <input type="checkbox" :value="a.id" v-model="settingsSelectedAccounts"
+                            @change="setRoomAccounts()" class="accent-indigo-600">
+                        <span class="text-slate-700 dark:text-slate-200">{{ a.username || a.id }}</span>
+                        <span v-if="a.default"
+                            class="px-1 py-0.5 rounded bg-indigo-50 text-indigo-600 dark:bg-indigo-900/40 dark:text-indigo-300 text-[10px]">{{ $t('Default') }}</span>
+                        <span class="ml-auto font-mono text-slate-400">{{ a.id }} · {{ a.coins }} <i class="fa-solid fa-coins text-amber-500"></i></span>
+                    </label>
+                </div>
+                <p v-if="settingsSelectedAccounts.length === 0 && settingsAccounts.some(a => a.default)"
+                    class="mt-1 text-[10px] text-slate-500">{{ $t('No room-specific account selected — default account(s) will be used.') }}</p>
+                <p v-else-if="settingsSelectedAccounts.length === 0"
+                    class="mt-1 text-[10px] text-amber-600">{{ $t('No account selected — private/group and paid recording will not run.') }}</p>
+            </div>
+
             <template v-if="settingsRoom.platform === 'xhamsterlive'">
                 <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">{{ $t('Paid show price caps (0 = no cap)') }}</div>
                 <div class="grid grid-cols-2 gap-3 mb-5">
@@ -1174,6 +1196,8 @@
                     settingsSize: '',   // size limit shown in that dialog (e.g. "1G", empty = unlimited)
                     settingsMaxTicket: 0,
                     settingsMaxGroup: 0,
+                    settingsAccounts: [],
+                    settingsSelectedAccounts: [],
                     budgetDialog: false,
                     budgetCap: '0',
                     spend: null,
@@ -1335,6 +1359,14 @@
                             'Ticket purchase off': '已关闭门票购买',
                             'Private recording off': '已关闭私密录制',
                             'No free spy access': '无免费偷窥额度',
+                            'No account selected': '未选择账号',
+                            'P2P private show does not allow spy recording': 'P2P 私密秀不允许 spy 录制',
+                            'Room accounts': '房间账号',
+                            'Default': '默认账号',
+                            'Select accounts for private/group recording and paid actions in this room.': '选择此房间可用于私密/群秀录制及付费操作的账号。',
+                            'No platform accounts configured': '未配置该平台账号',
+                            'No room-specific account selected — default account(s) will be used.': '此房间未单独选择账号 —— 将使用默认账号。',
+                            'No account selected — private/group and paid recording will not run.': '未选择账号 —— 私密/群秀和付费录制不会运行。',
                             'Not recordable': '暂时无法录制',
                             'ML Prediction': '机器学习预测', 'ML Model Status': '模型状态',
                             'Train Now': '立即训练', 'Trained': '已训练', 'Not Ready': '未就绪',
@@ -1731,15 +1763,36 @@
                     } catch (e) { this.showToast(this.$t('Network Error'), "error"); }
                 },
                 // ── Room settings dialog ───────────────────────────────────
-                openRoomSettings(room) {
+                async openRoomSettings(room) {
                     this.settingsRoom = room;
                     this.settingsTime = room.timeLimit > 0 ? Math.round(room.timeLimit / 1000) : 0;
                     this.settingsSize = this.sizeLimitToken(room.sizeLimitBytes);
                     this.settingsMaxTicket = Number(room.maxTicketRate || 0);
                     this.settingsMaxGroup = Number(room.maxGroupRate || 0);
+                    this.settingsAccounts = [];
+                    this.settingsSelectedAccounts = Array.isArray(room.accounts) ? [...room.accounts] : [];
+                    const roomId = room.id;
+                    try {
+                        const r = await api(`${HOST}/users?platform=${encodeURIComponent(room.platform)}`);
+                        if (r.ok) {
+                            const accounts = await r.json();
+                            if (this.settingsRoom?.id === roomId) this.settingsAccounts = accounts;
+                        }
+                    } catch (_) {}
                 },
                 closeRoomSettings() {
                     this.settingsRoom = null;
+                    this.settingsAccounts = [];
+                    this.settingsSelectedAccounts = [];
+                },
+                async setRoomAccounts() {
+                    if (!this.settingsRoom) return;
+                    try {
+                        const ids = this.settingsSelectedAccounts.join(',');
+                        const r = await api(`${HOST}/accounts?id=${this.settingsRoom.id}&accounts=${encodeURIComponent(ids)}`);
+                        this.showToast(await r.text());
+                        if (r.ok) await this.fetchdata();
+                    } catch (e) { this.showToast(this.$t('Network Error'), "error"); }
                 },
                 // Why a room is not recording, as returned by /dashboard. The detail is the raw
                 // platform-level reason (for example "no account") and stays untranslated.
@@ -1749,6 +1802,8 @@
                         ticket_purchase_off: 'Ticket purchase off',
                         private_filter_off: 'Private recording off',
                         no_free_spy: 'No free spy access',
+                        no_account: 'No account selected',
+                        p2p_show_unsupported: 'P2P private show does not allow spy recording',
                         preconfig_failed: 'Not recordable',
                     };
                     const label = keys[hint.code] ? this.$t(keys[hint.code]) : hint.code;

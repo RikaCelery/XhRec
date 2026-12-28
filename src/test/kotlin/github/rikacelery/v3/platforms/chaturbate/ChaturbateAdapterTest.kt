@@ -87,6 +87,22 @@ class ChaturbateAdapterTest {
     }
 
     @Test
+    fun `default accounts parse default flag and use sole account fallback`() {
+        val sole = ChaturbateAdapter(ChaturbateConfig(accounts = listOf(account)), httpClientProvider = mockProvider { error("no network") })
+        assertEquals(setOf(account.ref()), sole.effectiveAccounts(emptySet()))
+
+        val config = ChaturbateConfig.fromJson(buildJsonObject {
+            put("accounts", kotlinx.serialization.json.buildJsonArray {
+                add(buildJsonObject { put("id", "primary"); put("username", "a"); put("cookie", "x"); put("default", true) })
+                add(buildJsonObject { put("id", "backup"); put("username", "b"); put("cookie", "y") })
+            })
+        })
+        val flagged = ChaturbateAdapter(config, httpClientProvider = mockProvider { error("no network") })
+        assertEquals(setOf(AccountRef(CHATURBATE_PLATFORM_ID, "primary")), flagged.defaultAccounts())
+        assertEquals(setOf(AccountRef(CHATURBATE_PLATFORM_ID, "backup")), flagged.effectiveAccounts(setOf(AccountRef(CHATURBATE_PLATFORM_ID, "backup"))))
+    }
+
+    @Test
     fun `channel resolver normalizes slug url and propagates 404`() = runTest {
         val a = adapter { req ->
             when {

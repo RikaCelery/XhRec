@@ -227,6 +227,10 @@ class RoomComponent(
             is ActivateRecordingCmd -> change(cmd.roomId, activate = true) { it.copy(armed = true) }
             is DeactivateCmd -> change(cmd.roomId) { it.copy(armed = false) }
             is SetRoomSettings -> change(cmd.roomId) { it.copy(settings = cmd.settings) }
+            is SetRoomAccounts -> change(cmd.roomId) { room ->
+                val platform = room.channel.key.platform
+                room.copy(settings = room.settings.copy(accounts = cmd.accountIds.map { github.rikacelery.v3.platform.AccountRef(platform, it) }.toSet()))
+            }
             is SetRoomRateCap -> {
                 require(cmd.value >= 0) { "Rate cap must be non-negative" }
                 val key = when (cmd.kind) {

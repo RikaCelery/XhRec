@@ -83,9 +83,11 @@ fun Route.toolsRoutes(runtime: RecorderRuntime) {
         call.respond(buildJsonArray {
             accounts.forEach { account ->
                 add(buildJsonObject {
+                    put("id", account.id)
                     put("userId", account.userId)
                     put("username", account.username)
                     put("coins", account.coins)
+                    put("default", account.default)
                 })
             }
         })

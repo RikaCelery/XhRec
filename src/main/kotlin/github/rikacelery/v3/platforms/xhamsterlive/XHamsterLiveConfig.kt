@@ -128,7 +128,8 @@ data class XHamsterLiveAccount(
     val userId: Long,
     val username: String,
     val cookie: String,
-    val coins: Long = 0
+    val coins: Long = 0,
+    val default: Boolean = false
 ) {
     init {
         require(id.isNotBlank()) { "account id must not be blank" }
@@ -222,7 +223,11 @@ data class XHamsterLiveConfig(
                 val userId = (obj["userId"] as? JsonPrimitive)?.longOrNull ?: 0L
                 val username = (obj["username"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val cookie = (obj["cookie"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                XHamsterLiveAccount(id, userId, username, cookie, obj["coins"]?.jsonPrimitive?.longOrNull ?: 0)
+                XHamsterLiveAccount(
+                    id, userId, username, cookie,
+                    obj["coins"]?.jsonPrimitive?.longOrNull ?: 0,
+                    obj["default"]?.jsonPrimitive?.booleanOrNull ?: false
+                )
             }.orEmpty()
             return XHamsterLiveConfig(
                 hosts = hosts,
@@ -231,6 +236,12 @@ data class XHamsterLiveConfig(
                 accounts = accounts,
                 configPath = configPath
             )
+        }
+
+        fun defaultAccountRefs(accounts: List<XHamsterLiveAccount>): Set<AccountRef> {
+            val flagged = accounts.filter { it.default }
+            val chosen = if (flagged.isNotEmpty()) flagged else if (accounts.size == 1) accounts else emptyList()
+            return chosen.map { it.ref() }.toSet()
         }
 
         fun fromEnvOrFile(

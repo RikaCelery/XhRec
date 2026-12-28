@@ -6,6 +6,7 @@ import github.rikacelery.v3.events.GetRoomDetailedStatus
 import github.rikacelery.v3.events.GetRooms
 import github.rikacelery.v3.events.GetSessions
 import github.rikacelery.v3.platform.LiveState
+import github.rikacelery.v3.platforms.xhamsterlive.XHamsterLiveStatus
 import io.ktor.http.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -94,8 +95,8 @@ private val dashboardPage by lazy {
 
 private fun Room.limitMillis() = if (settings.timeLimit == Duration.INFINITE) 0L else settings.timeLimit.inWholeMilliseconds
 
-private fun RoomSession?.liveStatus() = when (this?.status) {
-    LiveState.LIVE -> accessKind ?: "live"
+internal fun RoomSession?.liveStatus() = when (this?.status) {
+    LiveState.LIVE -> if (accessKind in XHamsterLiveStatus.P2P_VARIANTS) "private" else accessKind ?: "live"
     LiveState.OFFLINE, LiveState.ENDED -> "offline"
     else -> "unknown"
 }
@@ -109,6 +110,9 @@ private fun JsonObjectBuilder.putLegacyRoom(room: Room, session: RoomSession?) {
     put("quality", room.settings.quality)
     put("timeLimit", room.limitMillis())
     put("sizeLimitBytes", room.settings.sizeLimitBytes)
+    put("accounts", buildJsonArray {
+        room.settings.accounts.forEach { add(it.id) }
+    })
     val policy = room.settings.accessPolicy
     put("recordPublic", policy["recordPublic"] ?: JsonPrimitive(true))
     put("recordFreeSpy", policy["recordFreeSpy"] ?: JsonPrimitive(room.channel.key.platform.value == "xhamsterlive"))

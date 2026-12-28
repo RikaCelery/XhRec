@@ -50,7 +50,8 @@ data class ChaturbateHosts(
 data class ChaturbateAccount(
     val id: String,
     val username: String,
-    val cookie: String
+    val cookie: String,
+    val default: Boolean = false
 ) {
     init {
         require(id.isNotBlank()) { "account id must not be blank" }
@@ -110,7 +111,7 @@ data class ChaturbateConfig(
                 val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 val username = (obj["username"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val cookie = (obj["cookie"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                ChaturbateAccount(id, username, cookie)
+                ChaturbateAccount(id, username, cookie, obj["default"]?.jsonPrimitive?.booleanOrNull ?: false)
             }.orEmpty()
             val bulkUpdate = (json["bulkUpdate"] as? JsonPrimitive)?.booleanOrNull ?: true
             val bulkCacheTtlMs = ((json["bulkCacheTtlMs"] as? JsonPrimitive)?.longOrNull ?: 20_000L).coerceAtLeast(0L)
@@ -126,6 +127,12 @@ data class ChaturbateConfig(
                 rateLimitCooldownMs = rateLimitCooldownMs,
                 affiliateWm = affiliateWm
             )
+        }
+
+        fun defaultAccountRefs(accounts: List<ChaturbateAccount>): Set<AccountRef> {
+            val flagged = accounts.filter { it.default }
+            val chosen = if (flagged.isNotEmpty()) flagged else if (accounts.size == 1) accounts else emptyList()
+            return chosen.map { it.ref() }.toSet()
         }
 
         fun fromEnvOrFile(

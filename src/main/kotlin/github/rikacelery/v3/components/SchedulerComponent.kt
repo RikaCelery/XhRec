@@ -187,17 +187,18 @@ class SchedulerComponent(
             require(room.settings.accounts.isEmpty() && room.settings.accessPolicy.isEmpty()) { "Access planner required" }
             return Authorized(null)
         }
+        val accounts = adapter.effectiveAccounts(room.settings.accounts)
         val episode = requireNotNull(observation?.episode) { "Access requires an episode" }
         if (payments != null) {
             val info = payments.observe(room, observation, paidKind)
             if (info.open) {
                 payments.checkOutstanding(room, info, actionsFor(observation.accessKind, paidKind), adapter.grants)
-                payments.refreshBalances(room.settings.accounts, adapter.grants)
+                payments.refreshBalances(accounts, adapter.grants)
             }
         }
-        val request = AccessRequest(room.channel.key, episode, room.settings.accounts,
+        val request = AccessRequest(room.channel.key, episode, accounts,
             observation.version ?: observationVersion, settingsVersion, room.settings.accessPolicy, observation.accessKind,
-            payments?.planningContext(room.settings.accounts, room, paidKind))
+            payments?.planningContext(accounts, room, paidKind))
         val authorized = when (val decision = planner.plan(request)) {
             is AccessDecision.Reuse -> {
                 val paid = decision.paid

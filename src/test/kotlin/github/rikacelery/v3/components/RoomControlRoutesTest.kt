@@ -80,6 +80,7 @@ class RoomControlRoutesTest {
             assertEquals(HttpStatusCode.OK, client.get("/restart?id=$cbId&token=test").status)
             assertEquals(HttpStatusCode.OK, client.get("/api/v2/restart?id=$cbId&token=test").status)
             assertEquals(HttpStatusCode.OK, client.get("/api/v2/deactivate?id=$cbId&token=test").status)
+            assertEquals(HttpStatusCode.OK, client.get("/api/v2/accounts?id=$cbId&accounts=main,backup&token=test").status)
 
             val updatedCb = runtime.requests.request<List<Room>>(GetRooms).first { it.id == cbId }
             assertEquals("480p", updatedCb.settings.quality)
@@ -87,6 +88,8 @@ class RoomControlRoutesTest {
             assertEquals(2L * 1024 * 1024 * 1024, updatedCb.settings.sizeLimitBytes)
             assertEquals(true, updatedCb.settings.accessPolicy["recordPrivate"]?.jsonPrimitive?.boolean)
             assertEquals(true, updatedCb.settings.accessPolicy["recordGroup"]?.jsonPrimitive?.boolean)
+            assertEquals(setOf("main", "backup"), updatedCb.settings.accounts.map { it.id }.toSet())
+            assertTrue(updatedCb.settings.accounts.all { it.platform == PlatformId("chaturbate") })
             assertFalse(updatedCb.armed)
 
             // POST /settings

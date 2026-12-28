@@ -225,11 +225,11 @@ docker run -d --name xhrec -p 8090:8090 \
 | `requirements.allowedCuts` | `["COMPLETE_UNIT"]` | HLS/XHamsterLive/Chaturbate 使用 `COMPLETE_UNIT`；ManyVids 等连续源需要 `["RECONNECT"]` |
 | `requirements.allowedOutputs` | `["INDEPENDENT"]` | ManyVids RTC 需要 `RAW_ARCHIVE`（其他 HLS 录制用 `INDEPENDENT`） |
 | `requirements.requireResume` | `false` | 要求已验证位置的精确续录 |
-| `accounts` | `[]` | 选中的账号 `{ "platform", "id" }`；id 必须存在于平台 JSON 的 `accounts[]`。为空表示不做账号相关/付费动作 |
+| `accounts` | `[]` | 选中的账号 `{ "platform", "id" }`；id 必须存在于平台 JSON 的 `accounts[]`。为空时继承平台默认账号，没有默认账号时不做账号相关/付费动作。可在 WebUI 房间设置的账号勾选框，或 `GET /accounts?id=<id>&accounts=<逗号分隔的 id>` 更新 |
 | `accessPolicy` | `{}` | 适配器专用 JSON；未知 key 或错误类型在添加/修改房间时被拒绝 |
 | `sourceOptions` | `{}` | 适配器专用源选项；只有 XHamsterLive 接受 `pkey`（非空字符串） |
 
-修改房间设置的规范入口是 `POST /api/v2/settings?id=<id>`（或 `/settings`），请求体是完整的 `RoomSettings` JSON；`/add`、`/filter`、`/quality`、`/limit`、`/sizelimit`、`/ratecap` 与 WebUI 是便捷入口。2.x 不读取 `list.conf` 行语法。
+修改房间设置的规范入口是 `POST /api/v2/settings?id=<id>`（或 `/settings`），请求体是完整的 `RoomSettings` JSON；`/add`、`/filter`、`/quality`、`/limit`、`/sizelimit`、`/ratecap`、`/accounts` 与 WebUI 是便捷入口。2.x 不读取 `list.conf` 行语法。
 
 #### 各平台 accessPolicy
 
@@ -253,7 +253,8 @@ docker run -d --name xhrec -p 8090:8090 \
       "userId": 123456,
       "username": "viewer",
       "cookie": "替换为该账号的 cookie",
-      "coins": 0
+      "coins": 0,
+      "default": true
     }
   ]
 }
@@ -261,7 +262,7 @@ docker run -d --name xhrec -p 8090:8090 \
 
 - 顶层 host 覆盖：`platformHosts`、`webSocketHosts`、`hlsMasterHost`、`hlsHosts`、`webHost`、`previewHost`、`thumbHost`；可选，默认值在 `XHamsterLiveHosts`。
 - `streamAuthKey`、`decryptKeys` 覆盖内置推流/解密密钥，请按敏感信息保管。
-- `accounts[].id` 是 `RoomSettings.accounts` 引用的 id；`userId`、`username`、`cookie` 属于该账号。`cookie` 是凭据，不要提交或写进日志。
+- `accounts[].id` 是 `RoomSettings.accounts` 引用的 id；`userId`、`username`、`cookie` 属于该账号。`cookie` 是凭据，不要提交或写进日志。`accounts[].default: true` 表示该账号用于房间未显式选择账号时的默认回退；可标记多个默认账号。若一个都没标记且只配置了一个账号，该唯一账号自动作为默认；多个未标记账号不会自动选中。
 - `coins` 只是**展示快照**（供 `/users` 使用），**付款判断从不使用它**。运行时会用各账号 cookie 从 `initial.client.user.tokens` 刷新它：启动后立即一次、之后每 5 分钟一次，并在 `/users` 请求时按需刷新（每账号短缓存）。回写只原子更新此文件的 `accounts[].coins`，保留其它字段、cookie 与 POSIX 权限；付款判断仍独立实时读取 token 余额。
 - 路径：默认 `xhamsterlive.json`，或 `XHREC_XHLIVE_CONFIG=/path/to/xhamsterlive.json`。文件缺失表示无账号并使用内置 hosts/密钥。
 - WebUI/API 的 host 覆盖（`POST /config/hosts?platform=xhamsterlive`）持久化在 `rooms.json.hosts`，不写回此文件，并立即生效。
@@ -271,7 +272,7 @@ docker run -d --name xhrec -p 8090:8090 \
 ```json
 {
   "accounts": [
-    { "id": "cb-main", "username": "viewer", "cookie": "替换为该账号的 cookie" }
+    { "id": "cb-main", "username": "viewer", "cookie": "替换为该账号的 cookie", "default": true }
   ],
   "bulkUpdate": true,
   "bulkCacheTtlMs": 20000,
@@ -279,7 +280,7 @@ docker run -d --name xhrec -p 8090:8090 \
 }
 ```
 
-可选顶层字段：`platformHosts`（默认 `["chaturbate.com","en.chaturbate.com"]`）、`thumbHost`、`accounts[]`（`id`、`username`、`cookie`）、`bulkUpdate`、`bulkCacheTtlMs`、`rateLimitCooldownMs`、`affiliateWm`。路径：`chaturbate.json` 或 `XHREC_CB_CONFIG`。Chaturbate 的 `accessPolicy` 只有上述三个布尔键；私人/团体录制需要配置账号。2.x 中 Chaturbate **没有**自动付费购买。
+可选顶层字段：`platformHosts`（默认 `["chaturbate.com","en.chaturbate.com"]`）、`thumbHost`、`accounts[]`（`id`、`username`、`cookie`、可选 `default`）、`bulkUpdate`、`bulkCacheTtlMs`、`rateLimitCooldownMs`、`affiliateWm`。路径：`chaturbate.json` 或 `XHREC_CB_CONFIG`。Chaturbate 的 `accessPolicy` 只有上述三个布尔键；私人/团体录制需要配置账号。`accounts[].default: true` 用于房间未显式选择账号时的默认回退；唯一配置账号自动作为默认。2.x 中 Chaturbate **没有**自动付费购买。
 
 ### manyvids.json
 
@@ -308,6 +309,8 @@ docker run -d --name xhrec -p 8090:8090 \
 ### 节目类型、开关与报价
 
 平台把一次性票务群秀和按分钟群秀都报告为 `groupShow`。只有 cam payload 的 `cam.show.details.groupShow.type` 能区分 `ticket` 与 `perMinute`；缺失或未知类型按 **ticket** 行为处理，绝不当作免费。kind 在运行期读取，不写入房间设置。
+
+私有秀状态 `p2p`、`p2pVoice` 在 WebUI 中显示为正在直播的私密状态，排期历史也记为开放的 P2P 时段。这两种状态不允许 spy 录制，按设计不录制：访问规划直接以 `p2p_show_unsupported` 等待，不请求平台、不使用账号、也不发起付费动作。节目回到 public/private HLS 后会自动恢复正常。
 
 | 开关 | 默认 | 允许的动作 |
 |---|---|---|
@@ -489,6 +492,7 @@ XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**
 | `/quality` | `id`, `q` | 设置画质偏好（legacy 省略 `q` 默认 `highest`；`/api/v2` 要求 `q`） |
 | `/limit` | `id`, `seconds`（legacy）/ `v`（也接受） | 时长限制（秒），`0` = 不限 |
 | `/sizelimit` | `id`, `size` 或 `v` | 大小限制，`0` = 不限 |
+| `/accounts` | `id`, `accounts` | 替换房间选中的账号 id（逗号分隔；空值清空），按房间平台存为 `{platform,id}` 引用 |
 | `/settings` | query `id` + JSON 请求体 | 替换全部 `RoomSettings`（规范完整设置入口） |
 
 `POST /api/v2/settings?id=<id>` 示例（`Content-Type: application/json`）：
@@ -569,7 +573,7 @@ XHamsterLive 房间的设置对话框显示五个录制开关：**Public shows**
 
 | 端点 | 参数 | 说明 |
 |---|---|---|
-| `/users` | `platform`（默认 `xhamsterlive`） | 该适配器配置账号的 `userId`、`username`、`coins`（自动从网站刷新的展示快照，并回写 `xhamsterlive.json`；绝不返回 cookie） |
+| `/users` | `platform`（默认 `xhamsterlive`） | 该适配器配置账号的 `id`、`userId`、`username`、`coins`（自动从网站刷新的展示快照，并回写 `xhamsterlive.json`）与 `default` 标记；绝不返回 cookie |
 | `/favorites/candidates` | `platform`（默认 `xhamsterlive`）、`users`（逗号分隔 id） | 收藏模型解析为名字；`existing` 标记已在 `rooms.json` 中的房间 |
 | `/favorites/import` | POST form `ids`、可选 `platform` | 导入勾选模型为未启用房间 |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | 见上 | 预测、开播时刻与预览数据 |
