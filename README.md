@@ -487,6 +487,12 @@ Room caps (`maxTicketRate`, `maxGroupRate`, non-negative Long, `0` = unlimited) 
   `xhamsterlive.json` is never used for this decision. Accounts are tried in `xhamsterlive.json`
   `accounts[]` order; the first account in that order whose `available >= price` and other checks
   pass is the payer. The first insufficient account does not block later eligible accounts.
+- While a free or paid spy session is actively recording, the recorder keeps it alive with
+  `PUT api/front/show/models/{modelId}/viewers/{userId}/show`, sending the first heartbeat within
+  seconds of the recording becoming active and then about once per minute. The request uses the
+  same account cookie and CSRF values as the active private grant. Heartbeats stop when that
+  private recording ends, is revoked, or changes to another show. This is a keep-alive, not a
+  purchase, and is independent of the one-shot paid request guard.
 
 ### What happens on a paid attempt
 

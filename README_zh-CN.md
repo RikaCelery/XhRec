@@ -346,6 +346,7 @@ docker run -d --name xhrec -p 8090:8090 \
 - 没有 token 时先尝试免费候选，再考虑付费。免费加入每个 episode/account 只发送**一次**。若加入返回 2xx 但 token 未到，`joinFree` 返回 `Waiting("free_token_waiting")`（本次尝试以 `free_token_waiting` 停在 Armed）；之后的慢复查中 `plan` 看到待处理免费尝试，返回 `Wait("free_join_pending", retry=true)`，只重读 cam payload，绝不重复 PUT。若免费尝试仍未结案（`IN_FLIGHT`、已受理待 token、未知），**即使免费资格消失，同一 episode 也绝不自动转付费**；只有 closed denied 后资格消失，或可观察新场边界，才可重新规划付费（仍需 `autoPaySpy`、预算、available、上限）。
 - 已有 token 且无免费权益、`autoPaySpy` 开启时，付费私密按保守规则计量（即使 token 来自站外已有购买）；必须有正 `spyRate` 与预算，否则拒绝录制而不是免费录制付费内容。`autoPaySpy` 关闭、`recordFreeSpy` 开启时，已有 token 免费复用且不计量。
 - 每次选择付款账号都会用该账号 cookie 读取**实时**余额 `initial.client.user.tokens`；`available = 实时 tokens − Σ unsettledAmount`（见下文），只有 `available >= price` 才可付款。`xhamsterlive.json` 的 `coins` 绝不用于此判断。付款账号按 `xhamsterlive.json` 的 `accounts[]` 顺序选择：该顺序中第一个 `available >= price` 且满足其他检查的账号即为付款账号；第一个余额不足的账号不会阻止后面的合格账号。
+- 免费或付费 spy 会话正在录制期间，录制器会发送心跳保持会话：`PUT api/front/show/models/{modelId}/viewers/{userId}/show`。私密录制刚变为活跃时在数秒内发送第一次，之后约每分钟一次；请求使用该私密 grant 对应账号的 cookie 与 CSRF。私密录制结束、被撤销或切换到其它节目后停止发送。心跳属于保活而非购买，不受一次性付费请求保护约束。
 
 ### 一次付费尝试会发生什么
 

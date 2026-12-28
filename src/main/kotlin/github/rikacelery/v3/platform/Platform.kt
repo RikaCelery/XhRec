@@ -29,6 +29,8 @@ interface PlatformAdapter {
     val events: PlatformEventSource? get() = null
     /** Runtime-only paid-show classification; never persisted into RoomSettings. */
     suspend fun paidShowKind(channel: ChannelKey): String? = null
+    /** Periodic keep-alive for active recording sessions; adapters without heartbeats ignore it. */
+    suspend fun heartbeatActiveSessions(activeChannels: Set<ChannelKey>) {}
     /** Drop in-memory tokens/leases for a removed or deactivated room; never touches the ledger. */
     fun revokeRoom(channel: ChannelKey) {}
 }
