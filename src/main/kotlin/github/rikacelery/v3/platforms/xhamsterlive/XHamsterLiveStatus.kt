@@ -10,13 +10,16 @@ object XHamsterLiveStatus {
     const val PUBLIC = "public"
     const val GROUP_SHOW = "groupShow"
     const val RTC_SHOW = "p2p"
+    const val RTC_VOICE_SHOW = "p2pVoice"
 
-    val PRIVATE_VARIANTS = setOf("private", "virtualPrivate")
+    val RTC_VARIANTS = setOf(RTC_SHOW, RTC_VOICE_SHOW)
+    val PRIVATE_VARIANTS = setOf("private", "virtualPrivate") + RTC_VARIANTS
     val OFFLINE_VARIANTS = setOf("off", "offline", "idle")
 
     fun isPublic(status: String): Boolean = status == PUBLIC
     fun isGroupShow(status: String): Boolean = status == GROUP_SHOW
-    fun isOffline(status: String): Boolean = status in OFFLINE_VARIANTS || status == RTC_SHOW
+    fun isOffline(status: String): Boolean = status in OFFLINE_VARIANTS
+    fun isRtc(status: String): Boolean = status in RTC_VARIANTS
     fun isPrivate(status: String): Boolean =
         status.isNotEmpty() && !isPublic(status) && !isGroupShow(status) && !isOffline(status)
 
@@ -30,6 +33,7 @@ object XHamsterLiveStatus {
         rawStatus.isBlank() -> null
         isPublic(rawStatus) -> PUBLIC
         isGroupShow(rawStatus) -> GROUP_SHOW
+        isRtc(rawStatus) -> rawStatus
         isPrivate(rawStatus) -> "private"
         else -> rawStatus
     }

@@ -176,9 +176,41 @@ class XHamsterLiveAdapterTest {
         assertEquals(o3.episode, o4.episode)
         assertEquals(LiveState.OFFLINE, o5.state)
         assertNull(o5.episode)
-        assertEquals(LiveState.OFFLINE, o6.state)
+        assertEquals(LiveState.LIVE, o6.state)
+        assertEquals("p2p", o6.accessKind)
+        assertNotNull(o6.episode)
+        assertNotEquals(o3.episode, o6.episode)
         assertEquals(LiveState.LIVE, o7.state)
         assertNotEquals(o1.episode, o7.episode)
+        a.close()
+    }
+
+    @Test
+    fun `exclusive private p2p is live but never planned or charged`() = runTest {
+        val statuses = ArrayDeque(listOf("p2p", "p2pVoice"))
+        val requests = AtomicInteger()
+        val a = adapter {
+            requests.incrementAndGet()
+            jsonResponse("""{"item":{"status":"${statuses.removeFirst()}"}}""")
+        }
+        val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val policy = buildJsonObject {
+            put("recordFreeSpy", true)
+            put("autoPaySpy", true)
+            put("autoPayTicket", true)
+            put("autoPayGroup", true)
+        }
+        repeat(2) { index ->
+            val observation = a.broadcasts.read(ch)
+            assertEquals(LiveState.LIVE, observation.state)
+            assertTrue(XHamsterLiveStatus.isRtc(observation.accessKind!!), "status ${observation.accessKind}")
+            val decision = a.access.plan(AccessRequest(
+                ch, observation.episode!!, setOf(account.ref()), 1, 1,
+                policy = policy, accessKind = observation.accessKind
+            ))
+            assertEquals(AccessDecision.Wait("p2p_show_unsupported", retry = true), decision)
+            assertEquals(index + 1, requests.get(), "p2p planning must not call the platform or payment endpoints")
+        }
         a.close()
     }
 

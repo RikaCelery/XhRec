@@ -106,6 +106,8 @@ class XHamsterLiveAdapter(
                 if (policy.recordPublic) AccessDecision.Reuse(GrantRef(request.episode, null))
                 else AccessDecision.Denied("public recording disabled")
             }
+            kind != null && XHamsterLiveStatus.isRtc(kind) ->
+                AccessDecision.Wait("p2p_show_unsupported", retry = true)
             kind == XHamsterLiveStatus.GROUP_SHOW -> planGroup(request, policy)
             kind != null && XHamsterLiveStatus.isPrivate(kind) -> planPrivate(request, policy)
             else -> AccessDecision.Wait("channel not live", retry = true)
@@ -567,7 +569,7 @@ class XHamsterLiveAdapter(
         events.updateHosts(next)
     }
 
-    override fun users() = accountSnapshots.map { PublicAccount(it.userId, it.username, it.coins) }
+    override fun users() = accountSnapshots.map { PublicAccount(it.id, it.userId, it.username, it.coins) }
 
     override val backgroundAccountRefresh: Boolean
         get() = config.configPath != null && config.accounts.isNotEmpty()
@@ -616,7 +618,7 @@ class XHamsterLiveAdapter(
                     }
                 }
             }
-            accountSnapshots.map { PublicAccount(it.userId, it.username, it.coins) }
+            accountSnapshots.map { PublicAccount(it.id, it.userId, it.username, it.coins) }
         }
         val now = clockMs()
         if (accounts.all { account ->

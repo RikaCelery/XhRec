@@ -19,6 +19,14 @@ import kotlin.test.*
 class DashboardRoutesTest {
     @TempDir lateinit var dir: File
 
+    @Test
+    fun `exclusive private p2p is displayed as private live status`() {
+        for (kind in listOf("p2p", "p2pVoice")) {
+            val session = RoomSession(1, SchedulerState.Armed, LiveState.LIVE, "", accessKind = kind)
+            assertEquals("private", session.liveStatus(), kind)
+        }
+    }
+
     private fun mockAdapter(platform: String, supportsPolicyKeys: Set<String> = setOf("recordPublic")) = object : PlatformAdapter {
         override val id = PlatformId(platform)
         override fun validatePolicy(policy: JsonObject) {
@@ -78,6 +86,7 @@ class DashboardRoutesTest {
             val xhRoom = runtime.requests.request<RoomAddedResponse>(AddRoom(xh.id, "shared"))
             val cbRoom = runtime.requests.request<RoomAddedResponse>(AddRoom(cb.id, "shared"))
             assertNotEquals(xhRoom.roomId, cbRoom.roomId)
+            runtime.requests.request<OkResponse>(SetRoomAccounts(xhRoom.roomId, setOf("main")))
 
             runtime.bus.publish(DownloadStarted(xhRoom.roomId, 1, "https://cdn.example/xh.mp4", 1000L))
             runtime.bus.publish(DownloadStarted(cbRoom.roomId, 1, "https://cdn.example/cb.m4s", 2000L))
@@ -94,6 +103,8 @@ class DashboardRoutesTest {
             val cbJson = rooms.first { it.jsonObject["id"]?.jsonPrimitive?.long == cbRoom.roomId }.jsonObject
             assertEquals("xhamsterlive", xhJson["platform"]?.jsonPrimitive?.content)
             assertEquals("xhamsterlive-shared", xhJson["nativeId"]?.jsonPrimitive?.content)
+            assertEquals(listOf("main"), xhJson["accounts"]?.jsonArray?.map { it.jsonPrimitive.content })
+            assertEquals(emptyList(), cbJson["accounts"]?.jsonArray?.map { it.jsonPrimitive.content })
             assertEquals(true, xhJson["recordFreeSpy"]?.jsonPrimitive?.boolean)
             assertEquals("chaturbate", cbJson["platform"]?.jsonPrimitive?.content)
             assertEquals("chaturbate-shared", cbJson["nativeId"]?.jsonPrimitive?.content)

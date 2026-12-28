@@ -15,4 +15,4 @@ interface PlatformTools {
     suspend fun favoriteName(id: Long): String?
 }
 
-data class PublicAccount(val userId: Long, val username: String, val coins: Long)
+data class PublicAccount(val id: String, val userId: Long, val username: String, val coins: Long)

@@ -115,5 +115,10 @@ internal fun Route.roomControlRoutes(runtime: RecorderRuntime, legacy: Boolean) 
         val value = request.queryParameters["size"] ?: required("v")
         bus.execute(SetRoomSizeLimit(roomId(), SizeStrSerializer.parseSizeString(value)), if (legacy) "Size limit set to $value" else "OK")
     } }
+    get("/accounts") { call.command {
+        val ids = request.queryParameters["accounts"].orEmpty()
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        bus.execute(SetRoomAccounts(roomId(), ids), if (legacy) "Room accounts updated" else "OK")
+    } }
     post("/settings") { call.command { bus.execute(SetRoomSettings(roomId(), receive<RoomSettings>()), "OK") } }
 }

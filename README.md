@@ -284,13 +284,13 @@ Example:
 | `requirements.allowedCuts` | `["COMPLETE_UNIT"]` | `COMPLETE_UNIT` for HLS/XHamsterLive/Chaturbate recordings; continuous sources such as ManyVids need `["RECONNECT"]` |
 | `requirements.allowedOutputs` | `["INDEPENDENT"]` | `RAW_ARCHIVE` is required for ManyVids RTC (`INDEPENDENT` otherwise) |
 | `requirements.requireResume` | `false` | Require verified resume positioning |
-| `accounts` | `[]` | Selected account refs `{ "platform", "id" }`; ids must exist in that platform's JSON config. Empty means no account-based/paid actions |
+| `accounts` | `[]` | Selected account refs `{ "platform", "id" }`; ids must exist in that platform's JSON config. Empty means no account-based/paid actions. The WebUI Room Settings account checkboxes or `GET /accounts?id=<id>&accounts=<comma-separated ids>` update this selection |
 | `accessPolicy` | `{}` | Adapter-specific object; unknown keys or wrong JSON types are rejected when a room is added/changed |
 | `sourceOptions` | `{}` | Adapter-specific source options; only XHamsterLive accepts `pkey` (non-empty string) |
 
 The canonical way to change room settings is `POST /api/v2/settings?id=<id>` (or `/settings`) with a
 complete `RoomSettings` JSON object; `/add`, `/filter`, `/quality`, `/limit`, `/sizelimit`,
-`/ratecap` and the WebUI are convenience entry points. The old `list.conf` line syntax does not exist
+`/ratecap`, `/accounts` and the WebUI are convenience entry points. The old `list.conf` line syntax does not exist
 in 2.x.
 
 #### Access policy per platform
@@ -401,6 +401,11 @@ The platform reports a one-time ticket show and a per-minute group show with the
 `groupShow` status. The cam payload's `cam.show.details.groupShow.type` distinguishes
 `ticket` from `perMinute`; a missing or unknown type is treated as **ticket** behaviour (never as
 free). The show kind is read at runtime and is not stored in room settings.
+
+Exclusive private shows (`p2p`, `p2pVoice`) are reported as live private shows in the WebUI and
+as open P2P intervals in the schedule history. They use WebRTC and are intentionally not
+recordable: the access planner waits with `p2p_show_unsupported` without contacting the platform,
+using an account, or starting a paid action. A return to public/private HLS resumes normally.
 
 | Switch | Default | What it permits |
 |---|---|---|
@@ -794,6 +799,7 @@ integers, `0` = unlimited). `/api/v2/add` returns the numeric room id; legacy `/
 | `/quality` | `id`, `q` | Set quality preference (legacy defaults to `highest` if `q` is omitted; `/api/v2` requires `q`) |
 | `/limit` | `id`, `seconds` (legacy) / `v` (also accepted) | Time limit in seconds; `0` = unlimited |
 | `/sizelimit` | `id`, `size` or `v` | Size limit; `0` = unlimited |
+| `/accounts` | `id`, `accounts` | Replace the room's selected account ids (comma-separated; empty clears). Stored as `{platform,id}` refs for the room's platform |
 | `/settings` | `id` query/query-string + JSON body | Replace all `RoomSettings` (canonical full-settings entry point) |
 
 `POST /api/v2/settings?id=<id>` example (send `Content-Type: application/json`):
@@ -879,7 +885,7 @@ text. `payment` (when present) is the view described under
 
 | Endpoint | Parameters | Description |
 |---|---|---|
-| `/users` | `platform` (default `xhamsterlive`) | Configured accounts exposed by that adapter: `userId`, `username`, `coins` (refreshed display snapshot, persisted to `xhamsterlive.json`; cookies never returned) |
+| `/users` | `platform` (default `xhamsterlive`) | Configured accounts exposed by that adapter: config account `id`, `userId`, `username`, `coins` (refreshed display snapshot, persisted to `xhamsterlive.json`; cookies never returned) |
 | `/favorites/candidates` | `platform` (default `xhamsterlive`), `users` (comma-separated ids) | Favorited models resolved to names; `existing` marks rooms already in `rooms.json` |
 | `/favorites/import` | POST form `ids`, optional `platform` | Import picked models as unarmed rooms |
 | `/ml/*`, `/model/schedule*`, `/preview/*` | see above | Prediction, schedule and preview data |

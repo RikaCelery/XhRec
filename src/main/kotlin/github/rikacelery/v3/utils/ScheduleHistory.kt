@@ -67,7 +67,7 @@ class ScheduleHistory {
         LiveState.LIVE.name, "public" -> CODE_PUBLIC
         "group", "groupShow", "ticket" -> CODE_TICKET
         "private" -> CODE_PRIVATE
-        "p2p" -> CODE_P2P
+        "p2p", "p2pVoice" -> CODE_P2P
         LiveState.OFFLINE.name, LiveState.ENDED.name -> CLOSED
         else -> UNKNOWN
     }
