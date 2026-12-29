@@ -489,7 +489,8 @@ Room caps (`maxTicketRate`, `maxGroupRate`, non-negative Long, `0` = unlimited) 
   pass is the payer. The first insufficient account does not block later eligible accounts.
 - While a free or paid spy session is actively recording, the recorder keeps it alive with
   `PUT api/front/show/models/{modelId}/viewers/{userId}/show`, sending the first heartbeat within
-  seconds of the recording becoming active and then about once per minute. The request uses the
+  seconds of the recording becoming active and then about every 10 seconds (matching the web
+  client). The request uses the
   same account cookie and CSRF values as the active private grant. Heartbeats stop when that
   private recording ends, is revoked, or changes to another show. This is a keep-alive, not a
   purchase, and is independent of the one-shot paid request guard.

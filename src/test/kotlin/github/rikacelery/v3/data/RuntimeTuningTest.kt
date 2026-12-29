@@ -28,5 +28,6 @@ class RuntimeTuningTest {
         assertEquals(120.seconds, tuning.downloaderDeadline)
         assertEquals(5.seconds, tuning.downloaderStallTimeout)
         assertEquals(500.milliseconds, tuning.downloaderRetryBackoff)
+        assertEquals(10.seconds, tuning.spyHeartbeatInterval)
     }
 }
