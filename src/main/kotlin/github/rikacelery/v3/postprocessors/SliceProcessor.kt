@@ -15,7 +15,7 @@ class SliceProcessor(
         withContext(Dispatchers.IO) { base.mkdirs() }
         runProcessStreaming(
             { line -> logger.info("[ffmpeg] {}", line) },
-            "ffmpeg", "-hide_banner", "-v", "error", "-i", input.absolutePath, "-c", "copy",
+            "ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", input.absolutePath, "-c", "copy",
             "-f", "segment", "-segment_time", sliceDuration.seconds.toString(),
             "-reset_timestamps", "1",
             File(base, "part_%03d.mp4").absolutePath

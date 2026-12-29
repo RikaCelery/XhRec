@@ -14,6 +14,7 @@ class FixStampProcessor(private val destinationFolder: File) : Processor() {
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "error",
+            "-y",
             "-i", input.absolutePath, "-c", "copy",
             output.absolutePath
         )

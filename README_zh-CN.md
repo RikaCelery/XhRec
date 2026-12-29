@@ -606,6 +606,12 @@ curl -skN "https://localhost:8090/debug/stream?types=request,data" | jq -c '.'
 
 `move` 目标与 `shell` 参数可用的模板变量：`{{ROOM_NAME}}`、`{{ROOM_ID}}`、`{{RECORD_START}}`、`{{RECORD_END}}`、`{{RECORD_DURATION}}`（秒）、`{{RECORD_DURATION_STR}}`、`{{RECORD_QUALITY}}`、`{{INPUT_ABS}}`、`{{INPUT_DIR}}`、`{{INPUT_NAME}}`、`{{INPUT_NAME_NOEXT}}`、`{{TOTAL_FRAMES}}`、`{{TOTAL_FRAMES_GUESS}}`。
 
+### 启动恢复
+
+启动 Writer 之前，XhRec 会扫描 `XHREC_TMP` 根目录中上次运行遗留的录制文件：带时长后缀的已封口文件，以及中断的 `-init` 文件。中断文件若不小于最小输出大小，会以文件最后修改时间作为结束时间进行封口并重命名加上时长后缀。所有候选按开始时间从旧到新，在启动后异步加入正常后处理队列，与刚关闭的新录制走完全相同的处理器流程。
+
+房间 id、开始时间、时长从 v1/v2 录制文件名解析；当前 catalog 中还能找到房间时，会用其名称与画质补全。隐藏文件、空文件/过小文件、不认识的命名、sidecar 与 `.fixed` 输出会被忽略。后处理成功前原临时文件会保留，因此处理器失败的文件会在下次重启时重试；内置 `fix_stamp` 与 `slice` 重试时覆盖旧输出，`move` 也覆盖目标；自定义 `shell` 处理器应同样能承受重放。已经移出临时目录到最终输出位置的文件不会再被扫描。
+
 示例：
 
 ```json
