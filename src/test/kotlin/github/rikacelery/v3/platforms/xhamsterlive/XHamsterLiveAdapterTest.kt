@@ -17,6 +17,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
@@ -227,6 +228,49 @@ class XHamsterLiveAdapterTest {
             assertEquals(AccessDecision.Wait("p2p_show_unsupported", retry = true), decision)
             assertEquals(index + 1, requests.get(), "p2p planning must not call the platform or payment endpoints")
         }
+        a.close()
+    }
+
+    @Test
+    fun `active private recording sends authenticated spy heartbeat`() = runTest {
+        val heartbeats = AtomicInteger()
+        var heartbeatBody = ""
+        var heartbeatCookie = ""
+        val a = adapter { req ->
+            when {
+                req.url.encodedPath.endsWith("/models/42/cam") ->
+                    jsonResponse("""{"cam":{"modelToken":"existing-tok"}}""")
+                req.url.encodedPath.endsWith("/config/initial") ->
+                    jsonResponse("""{"initial":{"client":{"csrfToken":"csrf-token","csrfTimestamp":"2026-12-29T00:00:00Z"}}}""")
+                req.method == HttpMethod.Put && req.url.encodedPath == "/api/front/show/models/42/viewers/99/show" -> {
+                    heartbeats.incrementAndGet()
+                    heartbeatBody = req.body.toByteArray().decodeToString()
+                    heartbeatCookie = req.headers[HttpHeaders.Cookie].orEmpty()
+                    jsonResponse("""{"show":{}}""")
+                }
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val ep = EpisodeKey(ch, "private-1")
+        assertIs<AccessDecision.Reuse>(
+            a.access.plan(AccessRequest(ch, ep, setOf(account.ref()), 1, 1, accessKind = "private"))
+        )
+
+        // No active private recording yet.
+        a.heartbeatActiveSessions(emptySet())
+        assertEquals(0, heartbeats.get())
+
+        a.heartbeatActiveSessions(setOf(ch))
+        assertEquals(1, heartbeats.get())
+        assertEquals(account.cookie, heartbeatCookie)
+        assertTrue("\"csrfToken\":\"csrf-token\"" in heartbeatBody, heartbeatBody)
+        assertTrue("\"csrfTimestamp\":\"2026-12-29T00:00:00Z\"" in heartbeatBody, heartbeatBody)
+
+        // Once the room/grant is revoked no further heartbeats are sent.
+        a.revokeRoom(ch)
+        a.heartbeatActiveSessions(setOf(ch))
+        assertEquals(1, heartbeats.get())
         a.close()
     }
 

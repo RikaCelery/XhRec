@@ -652,6 +652,25 @@ class XHamsterLiveAdapter(
         for (key in pendingQuotes.keys.toList()) if (OperationCodec.decode(key)?.nativeId == channel.nativeId) pendingQuotes.remove(key)
     }
 
+    override suspend fun heartbeatActiveSessions(activeChannels: Set<ChannelKey>) {
+        val targets = linkedMapOf<Pair<String, AccountRef>, XHamsterLiveAccount>()
+        for (grant in tokensByGrant.keys) {
+            val accountRef = grant.account ?: continue
+            if (grant.episode.channel !in activeChannels || !grant.episode.occurrence.startsWith("private-")) continue
+            val account = accountsByRef[accountRef] ?: continue
+            targets.putIfAbsent(grant.episode.channel.nativeId to accountRef, account)
+        }
+        for ((target, account) in targets) {
+            try {
+                apiClient.heartbeatSpyShow(target.first, account)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep the recording alive; the next interval retries the keep-alive.
+            }
+        }
+    }
+
     override suspend fun close() {
         tokensByGrant.clear()
         freeAttempts.clear()

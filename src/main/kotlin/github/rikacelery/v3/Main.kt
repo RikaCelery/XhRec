@@ -42,9 +42,11 @@ class RecorderRuntime(
     private val modelDir = File(config.configPath).absoluteFile.parentFile
     private val sampleInterval = tuning.previewSampleInterval
     private val accountRefreshInterval = tuning.accountRefreshInterval
+    private val spyHeartbeatInterval = tuning.spyHeartbeatInterval
     private var sampling: Job? = null
     private var previews: Job? = null
     private var accountRefresh: Job? = null
+    private var spyHeartbeats: Job? = null
     val mse = MseStore()
     private val data = DataChannel().apply { installHook(mse) }
     private val readyFiles = Channel<FileReady>(Channel.UNLIMITED)
@@ -140,6 +142,48 @@ class RecorderRuntime(
                 }
             }
         }
+        if (spyHeartbeatInterval.isPositive()) {
+            spyHeartbeats = scope.launch(Dispatchers.IO) {
+                val intervalMs = spyHeartbeatInterval.inWholeMilliseconds.coerceAtLeast(1L)
+                val tickMs = minOf(intervalMs, 5_000L)
+                val lastSent = mutableMapOf<ChannelKey, Long>()
+                while (isActive) {
+                    val activeIds = scheduler.snapshot()
+                        .filter { it.state == SchedulerState.Recording && it.accessKind == "private" }
+                        .map { it.roomId }.toSet()
+                    var activeChannels: Set<ChannelKey> = emptySet()
+                    if (activeIds.isNotEmpty()) {
+                        val rooms = try {
+                            requests.request<List<Room>>(GetRooms)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        activeChannels = rooms.filter { it.id in activeIds }.map { it.channel.key }.toSet()
+                    }
+                    lastSent.keys.retainAll(activeChannels)
+                    val now = System.currentTimeMillis()
+                    val due = activeChannels.filter { channel ->
+                        lastSent[channel]?.let { now - it >= intervalMs } ?: true
+                    }.toSet()
+                    if (due.isNotEmpty()) {
+                        lastSent.putAll(due.associateWith { now })
+                        for (id in registry.ids) {
+                            val adapter = registry[id] ?: continue
+                            try {
+                                adapter.heartbeatActiveSessions(due)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                // Heartbeat failure must not stop recording; retry next interval.
+                            }
+                        }
+                    }
+                    delay(tickMs)
+                }
+            }
+        }
     }
 
     private val stopLock = Mutex()
@@ -151,6 +195,7 @@ class RecorderRuntime(
         sampling?.cancelAndJoin()
         previews?.cancelAndJoin()
         accountRefresh?.cancelAndJoin()
+        spyHeartbeats?.cancelAndJoin()
         rooms.close()
         scheduler.close()
         writer.close()

@@ -41,6 +41,8 @@ data class RuntimeTuning(
     val downloaderStallTimeout: Duration = 5.seconds,
     val downloaderRetryBackoff: Duration = 500.milliseconds,
     val spendMeterInterval: Duration = 1.minutes,
+    /** Keep-alive interval for active private-show spy recordings. */
+    val spyHeartbeatInterval: Duration = 10.seconds,
     val paymentRetryInterval: Duration = 5.minutes,
     /** How often platform account display snapshots (for example XHammerLive coins) are refreshed. */
     val accountRefreshInterval: Duration = 5.minutes,

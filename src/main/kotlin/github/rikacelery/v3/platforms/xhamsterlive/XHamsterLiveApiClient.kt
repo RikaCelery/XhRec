@@ -320,6 +320,44 @@ class XHamsterLiveApiClient(
     suspend fun paidSpyShow(modelId: String, account: XHamsterLiveAccount): PaidCallOutcome =
         paidCall(account, "api/front/show/models/$modelId/viewers/${account.userId}/spy?source=proposePrivate", put = true)
 
+    /**
+     * Keeps an active private-show viewer session alive. The browser sends this PUT with the
+     * account's CSRF values; it is not a purchase and may be retried.
+     */
+    suspend fun heartbeatSpyShow(modelId: String, account: XHamsterLiveAccount): Boolean {
+        if (account.cookie.isBlank()) return false
+        val initial = try {
+            fetchInitial(account.cookie)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        val csrfToken = (initial.PathSingleOrNull("initial.client.csrfToken") as? JsonPrimitive)?.contentOrNull
+            ?.takeIf(String::isNotBlank) ?: return false
+        val csrfTimestamp = (initial.PathSingleOrNull("initial.client.csrfTimestamp") as? JsonPrimitive)?.contentOrNull
+            ?.takeIf(String::isNotBlank) ?: return false
+        val body = buildJsonObject {
+            put("csrfToken", csrfToken)
+            put("csrfTimestamp", csrfTimestamp)
+        }.toString()
+        return try {
+            withHostFallback(stopIf = { is4xx(it) }) { host ->
+                val response = apiClient.put(apiUrl(host, "api/front/show/models/$modelId/viewers/${account.userId}/show")) {
+                    header(HttpHeaders.Cookie, account.cookie)
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+                ensure2xx(host, response)
+                true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun fetchThumbnail(snapshotTimestamp: Long, modelId: String): ByteArray? {
         val url = thumbUrlBuilder(hosts.thumbHost, snapshotTimestamp, modelId)
         val response = thumbClient.get(url) {
