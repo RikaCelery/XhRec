@@ -12,6 +12,10 @@ services:
     container_name: xhrec
     stop_grace_period: 5m
     restart: unless-stopped
+    # Headroom for JVM heap + Metaspace/code/native/threads. Default JVM budget below measures
+    # ~129MiB warm and typically ~147-171MiB at 32 synthetic rooms; 128-room stress measured
+    # ~224-281MiB RSS, so raise memory/Xmx together for heavier real workloads.
+    mem_limit: 384m
     ports:
       - 8090:8090
     environment:
@@ -30,6 +34,15 @@ services:
       # Optional global rolling-24h token budget for XHamsterLive paid shows (0 = unlimited).
       # Flag > env > payments.json value > 0; an explicit value overrides and is written back.
       # XHREC_DAILYTOKENS: 500
+      # JVM memory budget (docker/entrypoint.sh defaults: -Xms32m -Xmx160m SerialGC, 2 CPUs, 8 coroutine workers).
+      # XHREC_JAVA_XMS: -Xms32m
+      # XHREC_JAVA_XMX: -Xmx160m
+      # XHREC_JAVA_GC: -XX:+UseSerialGC
+      # XHREC_JAVA_CPU: -XX:ActiveProcessorCount=2
+      # XHREC_JAVA_WORKERS: -Dkotlinx.coroutines.scheduler.max.pool.size=8
+      # XHREC_JAVA_OPTS: "-Xms64m -Xmx256m -XX:+UseG1GC"  # full replacement; empty = JVM defaults
+      # Shared HTTP transports bound in-flight OkHttp calls; invalid values fall back to 256.
+      # XHREC_HTTP_MAX_REQUESTS: 256
       # --- Optional: uncomment to override the app's own defaults. ---
       # XHREC_TLS: true          # Enable/disable HTTPS with a self-signed cert (default: true)
       # XHREC_PORT: 8090         # Must match the ports mapping and Dockerfile EXPOSE above if changed

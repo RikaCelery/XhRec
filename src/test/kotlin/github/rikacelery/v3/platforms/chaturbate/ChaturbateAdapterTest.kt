@@ -46,22 +46,26 @@ class ChaturbateAdapterTest {
     @TempDir lateinit var dir: File
     private val account = ChaturbateAccount("main", "viewer", "sessionid=secret-cb-cookie")
 
-    private fun mockProvider(handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData): HttpClientProvider {
+    private fun mockProvider(
+        evicted: MutableList<String>? = null,
+        handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+    ): HttpClientProvider {
         val client = HttpClient(MockEngine(handler)) { expectSuccess = false }
         return object : HttpClientProvider {
             override fun direct(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
             override fun proxied(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
+            override fun evict(key: String) { evicted?.add(key) }
         }
     }
-
     private fun MockRequestHandleScope.jsonResponse(body: String, status: HttpStatusCode = HttpStatusCode.OK) =
         respond(body, status, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
 
     private fun adapter(
         config: ChaturbateConfig = ChaturbateConfig(accounts = listOf(account), bulkUpdate = false),
         clockMs: () -> Long = System::currentTimeMillis,
+        evicted: MutableList<String>? = null,
         handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData
-    ) = ChaturbateAdapter(config = config, httpClientProvider = mockProvider(handler), clockMs = clockMs)
+    ) = ChaturbateAdapter(config = config, httpClientProvider = mockProvider(evicted, handler), clockMs = clockMs)
 
     @Test
     fun `ServiceLoader discovers both xhamsterlive and chaturbate adapters`() {
@@ -814,7 +818,8 @@ class ChaturbateAdapterTest {
     fun `CMAF fallback gets a fresh token instead of reusing the burned one`() = runTest {
         val ajax = AtomicInteger(0)
         val probed = Collections.synchronizedList(mutableListOf<String>())
-        val a = adapter { req ->
+        val evicted = Collections.synchronizedList(mutableListOf<String>())
+        val a = adapter(evicted = evicted) { req ->
             val path = req.url.encodedPath
             when {
                 path.endsWith("/get_edge_hls_url_ajax/") -> {
@@ -843,6 +848,7 @@ class ChaturbateAdapterTest {
             probed
         )
         assertEquals(2, ajax.get())
+        assertTrue("cb_m3u8_cb" in evicted, "resolution probe client must be evicted before the resolver returns")
         (result.source.driver as SegmentedDriver).close()
         a.close()
     }

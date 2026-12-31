@@ -6,19 +6,27 @@ import github.rikacelery.v3.data.StreamEnd
 import github.rikacelery.v3.data.StreamStart
 import github.rikacelery.v3.hooks.DataHook
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.collections.MutableList
-import kotlin.collections.isEmpty
-import kotlin.collections.isNotEmpty
-import kotlin.collections.mutableListOf
-import kotlin.collections.toList
 
-/** Retain live-preview state for at most this many rooms; the least recently active are dropped. */
+/** Retain live-preview state for at most this many rooms; the least recently active unwatched rooms are dropped. */
 private const val MAX_RETAINED_ROOMS = 64
+/** A slow preview client keeps at most this many frame references; recent segments replace older ones. */
+private const val SSE_CHANNEL_CAPACITY = 4
+/** Init segments are tiny metadata, but still have an explicit per-room/total byte budget. */
+private const val MAX_RETAINED_INIT_BYTES_PER_ROOM = 1024 * 1024
+private const val MAX_RETAINED_INIT_BYTES = 8 * 1024 * 1024
 
+/**
+ * Side-channel live preview store. Recording never reads from here: dropping preview frames is
+ * always safe for the Writer and must never block the data hook.
+ *
+ * Only rooms with an active `/mse/live` subscriber retain a media segment. Room metadata and a
+ * small bounded init segment are kept for catch-up while the room is recording; StreamEnd and the
+ * room-count cap release both. This is the memory-ownership boundary: zero viewers means zero
+ * retained media bytes, regardless of how many rooms are recording.
+ */
 class MseStore : DataHook {
 
     data class SegmentEntry(
@@ -41,7 +49,7 @@ class MseStore : DataHook {
         @Volatile var lastAccess: Long = System.currentTimeMillis(),
         val segCounter: AtomicInteger = AtomicInteger(0),
         @Volatile var latestIdx: Int = -1,
-        val sseChannels: MutableList<SendChannel<SseChunk>> = Collections.synchronizedList(mutableListOf())
+        val sseChannels: MutableList<Channel<SseChunk>> = Collections.synchronizedList(mutableListOf())
     )
 
     private val rooms = ConcurrentHashMap<Long, RoomState>()
@@ -59,86 +67,185 @@ class MseStore : DataHook {
     }
 
     private fun onStreamStart(roomId: Long) {
+        val now = System.currentTimeMillis()
         val state = rooms.computeIfAbsent(roomId) { RoomState() }
-        evictStale()
         state.generation++
         state.latestSegment = null
         state.segCounter.set(0)
         state.latestIdx = -1
-        state.lastAccess = System.currentTimeMillis()
+        state.lastAccess = now
+        evictStale()
+        // If all slots are held by watched rooms this new unwatched state can be dropped; the
+        // next data frame will recreate it and still no media is retained without subscribers.
+        if (rooms[roomId] !== state) return
     }
 
     /**
-     * Bound retained preview state. Each entry holds the init segment plus the latest media segment,
-     * so leaving one behind per room ever recorded is the leak; actively-recording rooms refresh
-     * [RoomState.lastAccess] on every segment, so the oldest entries are the finished ones.
+     * Enforce the room cap on both start and data paths. The old implementation only evicted in
+     * onStreamStart, and onStreamData immediately re-created every evicted active room.
+     * Unwatched rooms are metadata-only, so evicting one loses only its tiny init cache.
      */
     private fun evictStale() {
-        if (rooms.size <= MAX_RETAINED_ROOMS) return
+        val excess = rooms.size - MAX_RETAINED_ROOMS
+        if (excess <= 0) return
         rooms.entries
             .sortedBy { it.value.lastAccess }
-            .take(rooms.size - MAX_RETAINED_ROOMS)
+            .take(excess)
             .forEach { (id, state) ->
-                // Never evict a room someone is currently watching.
+                // Never evict a room someone is currently watching; cap may be exceeded only
+                // by rooms with live subscribers, whose retained bytes stay bounded per viewer.
                 if (state.sseChannels.isEmpty()) rooms.remove(id, state)
             }
+        trimInitBudget()
     }
 
     private fun onStreamData(msg: StreamData) {
+        val now = System.currentTimeMillis()
         val state = rooms.computeIfAbsent(msg.roomId) { RoomState() }
-        state.lastAccess = System.currentTimeMillis()
+        state.lastAccess = now
+        evictStale()
+        if (rooms[msg.roomId] !== state) return
 
-        val init = isInitSegment(msg)
-        if (init) {
-            state.init = msg.data
-            state.mime = extractMime(msg.data)
-            state.segCounter.set(0)
-            state.latestIdx = -1
-            state.latestSegment = null
-            broadcast(state, SseChunk.Meta(state.mime))
-            broadcast(state, SseChunk.Init(msg.data))
+        if (msg.initialization) {
+            val mime = extractMime(msg.data)
+            val retained = retainInit(state, msg.data)
+            var watchers: List<Channel<SseChunk>>
+            synchronized(state.sseChannels) {
+                state.init = retained
+                state.mime = mime
+                state.segCounter.set(0)
+                state.latestIdx = -1
+                state.latestSegment = null
+                watchers = state.sseChannels.toList()
+            }
+            // Existing subscribers always receive the current init even if it exceeded the
+            // catch-up retention budget. Control frames reset a slow subscriber's queued media.
+            broadcastInit(watchers, mime, msg.data)
         } else {
             val idx = state.segCounter.incrementAndGet()
-            state.latestIdx = idx
-            state.latestSegment = SegmentEntry(idx, msg.data, state.generation)
-            broadcast(state, SseChunk.Seg(msg.data))
+            val entry = SegmentEntry(idx, msg.data, state.generation)
+            val watchers: List<Channel<SseChunk>>
+            synchronized(state.sseChannels) {
+                state.latestIdx = idx
+                if (state.sseChannels.isEmpty()) {
+                    state.latestSegment = null
+                    watchers = emptyList()
+                } else {
+                    state.latestSegment = entry
+                    watchers = state.sseChannels.toList()
+                }
+            }
+            for (ch in watchers) offerMedia(ch, SseChunk.Seg(entry.data))
         }
     }
 
-    private fun broadcast(state: RoomState, chunk: SseChunk) {
-        for (ch in state.sseChannels.toList()) { // snapshot, no lock held during trySend
-            ch.trySend(chunk)
+    private fun retainInit(state: RoomState, data: ByteArray): ByteArray {
+        state.init = ByteArray(0)
+        if (data.size > MAX_RETAINED_INIT_BYTES_PER_ROOM) return ByteArray(0)
+        var used = rooms.values.sumOf { it.init.size.toLong() }
+        if (used + data.size <= MAX_RETAINED_INIT_BYTES) return data
+        rooms.values
+            .filter { it !== state && it.init.isNotEmpty() && it.sseChannels.isEmpty() }
+            .sortedBy { it.lastAccess }
+            .forEach { candidate ->
+                if (used + data.size > MAX_RETAINED_INIT_BYTES) {
+                    used -= candidate.init.size
+                    candidate.init = ByteArray(0)
+                }
+            }
+        return if (used + data.size <= MAX_RETAINED_INIT_BYTES) data else ByteArray(0)
+    }
+
+    private fun trimInitBudget() {
+        var used = rooms.values.sumOf { it.init.size.toLong() }
+        if (used <= MAX_RETAINED_INIT_BYTES) return
+        rooms.values
+            .filter { it.init.isNotEmpty() && it.sseChannels.isEmpty() }
+            .sortedBy { it.lastAccess }
+            .forEach { candidate ->
+                if (used > MAX_RETAINED_INIT_BYTES) {
+                    used -= candidate.init.size
+                    candidate.init = ByteArray(0)
+                }
+            }
+    }
+
+    private fun broadcastInit(watchers: List<Channel<SseChunk>>, mime: String, init: ByteArray) {
+        for (ch in watchers) {
+            drain(ch)
+            ch.trySend(SseChunk.Meta(mime))
+            ch.trySend(SseChunk.Init(init))
         }
+    }
+
+    private fun drain(ch: Channel<SseChunk>) {
+        var next = ch.tryReceive()
+        while (next.isSuccess) next = ch.tryReceive()
+    }
+
+    /**
+     * Real-time preview may skip media for a slow client. When its small queue is full the newest
+     * frame is dropped instead of evicting queued control/init bytes or blocking the data hook;
+     * once the client catches up the next frame is accepted in order. A new StreamStart/init
+     * resets the queue through [broadcastInit].
+     */
+    private fun offerMedia(ch: Channel<SseChunk>, chunk: SseChunk.Seg) {
+        if (ch.trySend(chunk).isFailure) return
     }
 
     private fun onStreamEnd(roomId: Long) {
-        rooms[roomId]?.generation?.inc()?.let { rooms[roomId]?.generation = it }
-        // terminate open SSE streams so their HTTP connections close instead of lingering
-        rooms[roomId]?.sseChannels?.forEach { it.close() }
-        rooms[roomId]?.sseChannels?.clear()
+        // Release both the latest media and init as soon as the recording ends. Existing
+        // subscribers are terminated so their HTTP connections close instead of lingering.
+        val state = rooms.remove(roomId) ?: return
+        state.generation++
+        state.latestSegment = null
+        state.init = ByteArray(0)
+        val watchers = synchronized(state.sseChannels) {
+            state.sseChannels.toList().also { state.sseChannels.clear() }
+        }
+        watchers.forEach { ch ->
+            drain(ch)
+            ch.close()
+        }
     }
 
     // ── SSE streaming ───────────────────────────────────────────────
     fun subscribe(roomId: Long): Channel<SseChunk> {
-        // bounded so slow/disconnected clients can't accumulate an unbounded backlog
-        val ch = Channel<SseChunk>(capacity = 64)
+        val ch = Channel<SseChunk>(capacity = SSE_CHANNEL_CAPACITY)
         val state = rooms.computeIfAbsent(roomId) { RoomState() }
-        state.sseChannels.add(ch)
-
-        // catch-up: replay meta + init + latest segment
-        if (state.init.isNotEmpty()) {
-            ch.trySend(SseChunk.Meta(state.mime))
-            ch.trySend(SseChunk.Init(state.init))
-            state.latestSegment?.let { ch.trySend(SseChunk.Seg(it.data)) }
+        state.lastAccess = System.currentTimeMillis()
+        val catchUp = synchronized(state.sseChannels) {
+            state.sseChannels.add(ch)
+            Triple(state.mime, state.init, state.latestSegment)
+        }
+        // Catch-up: replay meta + init + latest segment if one is currently retained. A room
+        // with no viewers may have no media segment; the next live frame starts the preview.
+        val (mime, init, latest) = catchUp
+        if (init.isNotEmpty()) {
+            ch.trySend(SseChunk.Meta(mime))
+            ch.trySend(SseChunk.Init(init))
+            latest?.let { ch.trySend(SseChunk.Seg(it.data)) }
         }
         return ch
     }
 
     fun unsubscribe(roomId: Long, ch: Channel<SseChunk>) {
-        rooms[roomId]?.sseChannels?.remove(ch)
+        val state = rooms[roomId] ?: return
+        synchronized(state.sseChannels) {
+            state.sseChannels.remove(ch)
+            if (state.sseChannels.isEmpty()) {
+                // No watcher can request a replay; drop the media byte array immediately.
+                state.latestSegment = null
+                state.lastAccess = System.currentTimeMillis()
+            }
+        }
     }
 
-    private fun isInitSegment(msg: StreamData): Boolean = msg.initialization
+    // ── Internal observability (tests/diagnostics; never drives recording) ──
+    internal fun retainedRoomCount(): Int = rooms.size
+    internal fun retainedMediaBytes(): Long = rooms.values.sumOf { it.latestSegment?.data?.size?.toLong() ?: 0L }
+    internal fun retainedInitBytes(): Long = rooms.values.sumOf { it.init.size.toLong() }
+    internal fun subscriberCount(roomId: Long): Int = rooms[roomId]?.let { state -> synchronized(state.sseChannels) { state.sseChannels.size } } ?: 0
 
     private fun extractMime(init: ByteArray): String {
         var i = 0

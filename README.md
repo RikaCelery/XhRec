@@ -103,15 +103,17 @@ per-platform configuration files (`xhamsterlive.json`, `chaturbate.json`); see
 
 The Docker Compose setup (see [`docker/docker-compose.yml`](docker/docker-compose.yml)) sets
 `XHREC_OUTPUT`, `XHREC_TMP`, `XHREC_FILE`, `XHREC_POST`, the three platform config variables and an
-optional `XHREC_API_TOKEN` / `XHREC_DAILYTOKENS`. The entry point is just
-`exec java -jar xhrec.jar "$@"`; there is no symlink setup and no `xhrec.json`.
+optional `XHREC_API_TOKEN` / `XHREC_DAILYTOKENS` and the JVM memory-budget variables described
+below. The entry point adds bounded JVM defaults before `exec java ... -jar xhrec.jar "$@"`; there
+is no symlink setup and no `xhrec.json`.
 
 ## Docker and deployment
 
 `docker/Dockerfile` builds the runtime image in two stages. The builder runs `./gradlew shadowJar`
-and the runtime stage copies `/app/build/libs/*-all.jar` to `/app/xhrec.jar`; the entry point is
-`exec java -jar xhrec.jar "$@"`. The runtime image includes ffmpeg and tzdata and exposes port
-`8090`.
+and the runtime stage copies `/app/build/libs/*-all.jar` to `/app/xhrec.jar`; the entry point
+defaults to `-Xms32m -Xmx160m -XX:+UseSerialGC -XX:ActiveProcessorCount=2
+-Dkotlinx.coroutines.scheduler.max.pool.size=8`, then `exec java ... -jar xhrec.jar "$@"`. The
+runtime image includes ffmpeg and tzdata and exposes port `8090`.
 
 The simplest deployment is the provided Compose file. Its relative volumes (`./config`,
 `./recordings`, `./tmp`) resolve relative to the **Compose file's directory** (`docker/`), so run:
@@ -150,6 +152,156 @@ override): `XHREC_API_TOKEN` protects the API/WebUI (prefer a Docker secret or m
 value); `XHREC_DAILYTOKENS` sets the global rolling 24h paid-show budget (`0` = unlimited);
 `XHREC_TLS` and `XHREC_PORT` override the defaults (`true`, `8090`) and the port must match the
 published port. The dashboard is then at `https://localhost:8090` (self-signed certificate).
+
+### Memory budget and shared HTTP transports
+
+The container entry point starts the JVM with an explicit budget instead of the JVM's locally
+observed 4GiB default max heap / G1 expansion. Each part can be overridden in the Compose
+environment or a local override:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `XHREC_JAVA_XMS` | `-Xms32m` | initial committed heap |
+| `XHREC_JAVA_XMX` | `-Xmx160m` | max heap; raise for many high-bitrate rooms |
+| `XHREC_JAVA_GC` | `-XX:+UseSerialGC` | single-threaded GC keeps GC native/thread overhead low |
+| `XHREC_JAVA_CPU` | `-XX:ActiveProcessorCount=2` | limits JVM GC/compiler parallelism and detected CPUs |
+| `XHREC_JAVA_WORKERS` | `-Dkotlinx.coroutines.scheduler.max.pool.size=8` | keeps 8 `Dispatchers.Default` workers for scalable room processing (IO has its own pool) |
+| `XHREC_JAVA_OPTS` | unset | complete replacement for the JVM flags (word-split); empty string = raw JVM defaults |
+| `XHREC_HTTP_MAX_REQUESTS` | `256` | `maxRequests` and `maxRequestsPerHost` of every shared OkHttp Dispatcher; invalid/non-positive values fall back to 256 |
+
+`docker/docker-compose.yml` sets `mem_limit: 384m` to leave native/Metaspace/code/thread headroom.
+The limit is a container safety cap, not a promise that RSS stays below it for every workload.
+Raise `XHREC_JAVA_XMX` (and the memory limit) for a high-bitrate or large-room deployment, or use
+`XHREC_JAVA_OPTS="-Xms64m -Xmx256m -XX:+UseG1GC"` if Serial GC pauses are unacceptable on your
+hardware. `java -jar build/libs/XhRec-all.jar` outside Docker does not read these variables; pass
+the same flags explicitly there.
+
+**Why 160m and workers=8.** The t33/t35 repeated tests found `128m` + 8 Default workers could OOM
+non-deterministically at the 128-room synthetic stress load, while `128m` + 4 workers shifted the
+pressure to lower application concurrency and higher GC pauses. That is not a scalable fix for
+hundreds/thousands of rooms. The default keeps all 8 application workers and uses `160m` heap
+headroom; network concurrency is bounded separately at the HTTP transport layer (below), not by
+throttling coroutine workers. Do not describe the old `128m/pool8` default as stable.
+
+Measured locally on macOS arm64 / Temurin 17 (synthetic in-process recorder driver, loopback only,
+no credentials; `ps` KiB/1024=MiB). Full RecorderRuntime/Scheduler/Session/Writer/MseStore/Metric
+are used; recording bytes still complete when preview frames are skipped.
+
+| Scenario | t31 baseline (JVM defaults, G1) | Final default (`160m/pool8` + MseStore + shared HTTP) |
+|---|---|---|
+| Actual jar, empty catalog, warm `/metrics` (12s) | 160.7MiB RSS, committed heap ~68MiB, 36 threads | **131.0MiB** peak, committed heap ~31MiB, 22 threads, GC total 29ms |
+| 1 active synthetic room, 512KiB/2s, 12s | not separately measured (warm floor above) | **120.8MiB** peak, 21 threads, 9/9 success, GC total 29ms |
+| 32 active rooms, 512KiB/2s, 32s | 317.8MiB peak, committed heap 334MiB, 50 threads | **151.8MiB** peak, 26 threads, 608/608 success, GC total 90ms (t33 additional 147–156MiB) |
+| 128 active rooms, 1MiB/2s (t35 final 3 rounds: 40s, 40s, 60s) | 872.7MiB peak, committed heap 2.50GiB, 103 threads | **215.4 / 262.8 / 274.2MiB** peak, 26 threads each, success 2944/2944/4224, OOM/ERROR 0, GC total 635/549/742ms |
+| 128 active rooms, same load (t33 independent candidate-A 3 rounds) | — | 224.23 / 256.78 / 280.69MiB, all healthy, GC total 389.1/672.4/317.2ms, max pause 31.0–51.3ms |
+
+The **≤200MiB target is defined for warm idle and the typical 32-room workload only**. Across the
+six healthy `160m/pool8` high-load rounds above, 128 rooms × 1MiB/2s measured **~215–281MiB**
+(mean ~252MiB); it is **not** a ≤200MiB workload and no arbitrary/high-load ≤200MiB claim is made.
+The remaining gap is committed heap plus fixed JVM native/Metaspace/code/thread overhead, not
+retained Mse preview media. A healthy repeated ≤200MiB high-load profile has not been demonstrated
+on this JVM/native stack; making that a hard requirement needs a separate effort (for example
+non-blocking NIO or virtual-thread transport, further in-flight byte/request-budget work) plus Linux
+cgroup and longer real-workload soak testing. Lower-heap probes (`128m/pool4`, `96m`, `80m`) were
+either non-scalable concurrency caps or had OOM/GC regressions and are not the default. `160m`
+G1 was healthy but used ~269–277MiB RSS plus more threads; `192m` reached ~304MiB in an exploratory
+run, so neither is the default.
+
+`MseStore` (`/mse/live`) remains a side-channel preview, never a recording dependency. It retains
+only one latest media segment for rooms with an active SSE subscriber (zero viewers = zero retained
+media bytes), bounds room/init metadata (64 rooms, 1MiB init per room/8MiB total) on both start and
+data paths, clears media on the last unsubscribe and all state on StreamEnd, and gives each slow
+viewer a 4-frame queue: newer media is skipped when full, init is preserved, and a new init resets
+the queued generation. Recording bytes, Writer queues and final files are unaffected. Final
+histograms: typical32 `[B`=4.42MB, `RoomState`=32, no `SegmentEntry`; high128 `[B`=5.05MB,
+`RoomState`=64, no `SegmentEntry` (t31 baseline high128 `[B`=132.88MiB with 128 retained segments).
+
+**HTTP client ownership (t37 structural fix).** `ClientManager` now separates a caller **key lease**
+from the underlying **shared transport**. The transport profile is `(direct/proxied/impersonated,
+http1, expectSuccess, role/pool policy, proxy, impersonated TLS profile + cookieJarKey)`. Keys in
+the same profile share one Ktor `HttpClient` and its OkHttp engine/Dispatcher/ConnectionPool.
+Anonymous Chat room keys share the same anonymous jar; different account `cookieJarKey`s are always
+different transports and cookie jars are never merged. Seed/login cookies persist in their own jar
+across individual key evictions, but never cross jars.
+
+- Real driver keys are classified correctly: `cb_<slug>_m3u8`, `xhlive_<id>_m3u8`,
+  `cb_m3u8_<slug>`, `xhlive_m3u8_<id>` are playlist; `xhlive_master_<id>`/`master_*` are master;
+  `cb_<slug>_seg`, `xhlive_<id>_seg`, `dl_*` are download; `preconfig_*` is preconfig; `px_*` is
+  proxy. Playlist/master/preconfig use a short pool (`maxIdle=4`, keep-alive 30s), pings and
+  connection telemetry; download/other keep the longer pool (`maxIdle=16`, 5min) without per-request
+  listener overhead. Probe/master resolver clients are also evicted in `finally` when resolution ends.
+- Every shared transport gets its own bounded OkHttp `Dispatcher`: `maxRequests=256` and
+  `maxRequestsPerHost=256` by default, overridable with `XHREC_HTTP_MAX_REQUESTS`. Queueing is
+  inside OkHttp's asynchronous dispatcher; callers are not blocked on a semaphore. This limits
+  in-flight network calls/threads without reducing room/coroutine parallelism. It is network-side
+  backpressure: under a burst above the limit, requests queue and latency rises.
+- `removeClient(key)` releases only that key's leases. A transport stays alive while any key still
+  leases it, so evicting room A cannot close room B's client/Dispatcher/Pool. Only the last lease
+  closes the transport once; a later key then gets a fresh transport. `ClientManager.close()` clears
+  all leases/cookies and closes each live transport once. `newSingleShotClient` for paid writes is
+  deliberately independent and never shared/cached. A forced eviction with siblings remaining does
+  not `evictAll()` the shared pool; stale sockets are discarded by OkHttp on failed calls.
+
+**Shared transport benchmark** (`docker/network-benchmark.sh`, loopback HTTP, no TLS/credentials;
+benchmark JVM flags `Xms64m/Xmx1024m/SerialGC/ActiveCPU2/pool8/NMT` are for comparison with t37,
+not product defaults). Each logical driver key is warmed sequentially, then **all logical clients
+are sent concurrently** with 200ms delayed responses; half the keys are evicted and the remaining
+clients are requested again. All runs reported 100% warm, burst and after-eviction success.
+
+| Mode / logical clients | t37 per-key client baseline (RSS, threads, TCP) | t35 shared transport (peak RSS, threads, TCP) |
+|---|---|---|
+| Direct, 32 clients | 128.56MiB, 46, 32 | 130.38MiB, 57, 16 (small-N noise; concurrent burst keeps more threads live) |
+| Direct, 300 clients | 171.56MiB, 315, 300 | 169.05MiB, 285, 16 |
+| Direct, 1000 clients | 295.81MiB, 1015, 1000 | **190.63MiB**, 299, 16 |
+| Proxied XHLive, 32 rooms / 64 clients | 143.34MiB, 78, 64 | **135.31MiB**, 85, 20 |
+| Proxied XHLive, 300 rooms / 600 clients | 228.08MiB, 615, 300 | **211.36MiB**, 539, 20 |
+| Proxied XHLive, 1000 rooms / 2000 clients | 448.08MiB, 2015, 2000 | **250.75MiB**, 555, 20 |
+| Impersonated Chat, 32 rooms / 64 clients | 148.17MiB, 78, 64 | 147.89MiB, 86, 20 |
+| Impersonated Chat, 300 rooms / 600 clients | 291.86MiB, 615, 300 | **221.36MiB**, 540, 20 |
+| Impersonated Chat, 1000 rooms / 2000 clients | 662.41MiB, 2016, 2000 | **261.89MiB**, 561, 20 |
+
+At 1000 rooms the final run keeps only 1–2 live transports and ~16–20 open sockets (FD total 25–29)
+instead of one client/thread/pooled socket per key; RSS falls by ~35% direct, ~44% proxied and ~61%
+for the worst-case impersonated path, and peer threads fall from ~1000/2015/2016 to 299/555/561.
+Threads in this table are sampled during the concurrent burst; OkHttp's up-to-256 in-flight
+executor threads per saturated transport remain visible for its idle keep-alive period. At 32
+concurrent rooms the thread/RSS gain is small or slightly noisy because all 64 calls are in flight;
+the large structural gain is at hundreds/thousands of logical clients and in bounded idle pools.
+These are loopback plain-HTTP numbers; real TLS/impersonator native buffers, CDN latency/failures
+and Linux cgroup accounting still need target-host validation. Only network logical-client scale
+was measured to 1000 rooms; full RecorderRuntime was measured to 128 active rooms.
+
+### Reproducible local memory benchmarks
+
+`docker/memory-benchmark.sh` builds the jar, compiles the in-process synthetic harness from
+`src/test/kotlin/github/rikacelery/v3/benchmark/MemoryLoadHarness.kt`, runs it on loopback only,
+samples RSS once per second, and saves `heap_info`, `jstat`, thread dump, class histogram,
+per-room `/status` and `/metrics` plus a summary under `/tmp/xhrec-memory-benchmark/results/`.
+It uses no real platforms, sockets to external hosts, or credentials.
+
+```shell
+docker/memory-benchmark.sh --name idle --rooms 0 --seconds 12
+docker/memory-benchmark.sh --name one-room --rooms 1 --segment-bytes 524288 --seconds 12
+docker/memory-benchmark.sh --name typical32
+docker/memory-benchmark.sh --name high128 --rooms 128 --segment-bytes 1048576 --seconds 40
+docker/memory-benchmark.sh --name high128-long --rooms 128 --segment-bytes 1048576 --seconds 60
+docker/memory-benchmark.sh --name baseline-g1 --java-opts ""   # JVM defaults for comparison
+```
+
+`GC.class_histogram` runs after the timeline and forces a Full GC, so its post-histogram RSS is
+reported separately and never treated as the steady-state peak. The measurement records both
+before/after heap used/committed and GC counts; histogram `[B` total plus `MseStore$RoomState`/
+`SegmentEntry` counts prove the preview retention fix.
+
+`docker/network-benchmark.sh` builds test classes/shadowJar and starts
+`docker/network-benchmark-server.py` on loopback only. It runs one fresh JVM per mode/room count,
+records peak RSS via 50ms `ps` sampling, heap/non-heap, thread count, open FD/TCP via `lsof`, GC
+count/time, NMT summary, live transports/leases, and warm/burst/after-evict success:
+
+```shell
+docker/network-benchmark.sh --modes direct,proxied,impersonated --rooms 32,300,1000 --delay 0.2
+# raw results: /tmp/xhrec-network-benchmark/results/<mode>-<rooms>.txt
+```
 
 Run **one** XhRec container for a given config directory/account; do not scale/replicate it with the
 same account or shared config. No 1.x files are imported automatically. The ManyVids proxy is not a

@@ -32,6 +32,7 @@ import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.util.Collections
 import java.util.ServiceLoader
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -44,12 +45,16 @@ class XHamsterLiveAdapterTest {
     private val key = XHamsterLiveConfig.DEFAULT_DECRYPT_KEY
     private val account = XHamsterLiveAccount("main", 99L, "viewer", "sid=secret-cookie")
 
-    private fun mockProvider(handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData): HttpClientProvider {
+    private fun mockProvider(
+        evicted: MutableList<String>? = null,
+        handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+    ): HttpClientProvider {
         val engine = MockEngine(handler)
         val client = HttpClient(engine) { expectSuccess = false }
         return object : HttpClientProvider {
             override fun direct(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
             override fun proxied(key: String, http1: Boolean, expectSuccess: Boolean): HttpClient = client
+            override fun evict(key: String) { evicted?.add(key) }
         }
     }
 
@@ -62,8 +67,9 @@ class XHamsterLiveAdapterTest {
             spyTokenPollDelay = 1.milliseconds,
             spyTokenPollRetryDelay = 1.milliseconds
         ),
+        evicted: MutableList<String>? = null,
         handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData
-    ) = XHamsterLiveAdapter(config = config, httpClientProvider = mockProvider(handler))
+    ) = XHamsterLiveAdapter(config = config, httpClientProvider = mockProvider(evicted, handler))
 
     @Test
     fun `default accounts prefer explicit flags and fall back to the sole configured account`() {
@@ -678,14 +684,14 @@ class XHamsterLiveAdapterTest {
             )
             runtime.requests.request<OkResponse>(ActivateRecordingCmd(room.roomId))
             withTimeout(5.seconds) {
-                while (events.filterIsInstance<FileReady>().size < 2) delay(10)
+                while (synchronized(events) { events.count { it is FileReady } } < 2) delay(10)
             }
-            val readyFiles = events.filterIsInstance<FileReady>()
+            val readyFiles = synchronized(events) { events.filterIsInstance<FileReady>() }
             val files = readyFiles.map { it.file.readText() }
             assertEquals(listOf("INITSEG1", "INITSEG3"), files)
             assertEquals(listOf("720p", "720p"), readyFiles.map { it.quality })
             assertEquals(2, masterCalls.get())
-            assertTrue(events.any { it is SegmentGapDetected })
+            assertTrue(synchronized(events) { events.any { it is SegmentGapDetected } })
             runtime.stop()
         } finally {
             scope.cancel()
@@ -744,7 +750,8 @@ class XHamsterLiveAdapterTest {
     @Test
     fun `media source resolver injects the pure fMP4 init validator`() = runTest {
         val encrypted = fmp4InitSegment("avc1", "enca")
-        val a = adapter { req ->
+        val evicted = Collections.synchronizedList(mutableListOf<String>())
+        val a = adapter(evicted = evicted) { req ->
             val path = req.url.encodedPath
             when {
                 path.endsWith("/master/42_auto.m3u8") -> respond(
@@ -773,6 +780,8 @@ class XHamsterLiveAdapterTest {
         assertNull(validator.rejectionReason(fmp4InitSegment("avc1", "mp4a")))
         assertNull(validator.rejectionReason(ByteArray(0)))
         assertNull(validator.rejectionReason("not an mp4".encodeToByteArray()))
+        assertTrue("xhlive_master_42" in evicted, "master probe client must be released after resolution")
+        assertTrue("xhlive_m3u8_42" in evicted, "variant probe client must be released after resolution")
         (result.source.driver as SegmentedDriver).close()
         a.close()
     }
