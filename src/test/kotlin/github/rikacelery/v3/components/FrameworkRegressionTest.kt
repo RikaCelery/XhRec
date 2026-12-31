@@ -99,6 +99,7 @@ class FrameworkRegressionTest {
         val result = record(driver, RoomSettings(sizeLimitBytes = 1), hook = hook)
         assertEquals(EndReason.WriterError, result.reason)
         assertEquals("disk full", result.failure)
+        assertTrue(result.retryable)
         assertEquals(pos(1), result.checkpoint?.position)
         assertEquals(listOf("1"), contents())
         assertEquals("disk full", events.filterIsInstance<WriterFatal>().single().error)
@@ -607,6 +608,71 @@ class FrameworkRegressionTest {
         assertEquals(3, calls)
         scheduler.close()
         writer.close()
+    }
+
+    @Test
+    fun `writer error retries while room remains live and succeeds after space recovers`() = runTest {
+        val retryTuning = tuning.copy(preconfigRetryInterval = 100.milliseconds)
+        var opens = 0
+        var firstOpen = true
+        val hook = object : WriterHook {
+            override suspend fun beforeFileOpen(roomId: Long, path: String): String {
+                opens++
+                return path
+            }
+            override suspend fun beforeWrite(roomId: Long, data: ByteArray): ByteArray {
+                if (firstOpen) {
+                    firstOpen = false
+                    throw IOException("No space left on device")
+                }
+                return data
+            }
+            override suspend fun afterFileClosed(roomId: Long, file: File) {}
+        }
+        val channel = DataChannel()
+        val writer = WriterComponent(
+            channel, dir, listOf(hook), 0, bus, backgroundScope,
+            ioDispatcher = StandardTestDispatcher(testScheduler)
+        )
+        val sessions = SessionComponent(
+            channel, DownloaderComponent(bus, retryTuning), bus, retryTuning,
+            clock = testScheduler.timeSource
+        )
+        val scheduler = SchedulerComponent(PlatformRegistry(listOf(Adapter())), sessions, retryTuning, bus, backgroundScope)
+        writer.start()
+        scheduler.start()
+        try {
+            val room = Room(1, ChannelRef(key, "room"), armed = true)
+            scheduler.update(room, BroadcastObservation(key, LiveState.LIVE, Instant.now(), episode = episode))
+            runCurrent()
+            val failed = scheduler.snapshot().single()
+            assertEquals(SchedulerState.Failed, failed.state)
+            assertTrue(failed.error.orEmpty().contains("No space left on device"), failed.error)
+            assertEquals(1, opens)
+
+            advanceTimeBy(99)
+            runCurrent()
+            assertEquals(1, opens, "must wait for the retry interval")
+
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(2, opens, "an armed live room must retry its writer failure")
+            assertEquals(1, events.filterIsInstance<WriterFatal>().size)
+            assertTrue(events.filterIsInstance<FileReady>().any { !it.file.name.contains("-init.") })
+
+            scheduler.update(
+                room,
+                BroadcastObservation(key, LiveState.OFFLINE, Instant.now(), episode = null, accessKind = null)
+            )
+            runCurrent()
+            val opensAfterOffline = opens
+            advanceTimeBy(500)
+            runCurrent()
+            assertEquals(opensAfterOffline, opens, "an offline room must stop retrying")
+        } finally {
+            scheduler.close()
+            writer.close()
+        }
     }
 
     @Test fun `out of order downloads commit in order and retain gaps across rotations`() = runTest {

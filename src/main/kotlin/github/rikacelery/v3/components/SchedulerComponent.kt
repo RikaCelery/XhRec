@@ -401,7 +401,12 @@ class SchedulerComponent(
                 }
                 when {
                     entry.removed -> forget(id)
-                    result.reason == EndReason.WriterError -> state(entry, SchedulerState.Failed, result.failure)
+                    result.reason == EndReason.WriterError -> {
+                        state(entry, SchedulerState.Failed, result.failure)
+                        // Disk-full and other writer failures are environmental and recoverable.
+                        // Keep trying while the room is still armed and live; stop when it is not.
+                        if (eligible(entry)) scheduleRetry(entry)
+                    }
                     paymentStop != null -> {
                         state(entry, SchedulerState.Armed, paymentStop)
                         if (paymentStop == "daily_budget_spent") schedulePaymentRetry(entry)

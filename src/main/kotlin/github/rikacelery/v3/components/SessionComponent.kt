@@ -123,7 +123,9 @@ class SessionComponent(
             reason,
             output.checkpoint ?: sameTimelinePrevious,
             error?.message ?: error?.javaClass?.simpleName,
-            retryable = error is DriverError.Temporary || error is java.io.IOException || error is TimeoutCancellationException,
+            retryable = error != null && generateSequence<Throwable>(error) { it.cause }.any {
+                it is DriverError.Temporary || it is java.io.IOException || it is TimeoutCancellationException
+            },
             refreshSource = error is DriverError.Expired,
             madeProgress = output.madeProgress
         )
