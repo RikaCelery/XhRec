@@ -58,8 +58,10 @@ class XHamsterLiveSegmentedDriver(
 ) : SegmentedDriver {
     private val playlistKey = "${clientKey}_m3u8"
     private val segmentKey = "${clientKey}_seg"
-    private val playlistClient by lazy { httpClientProvider.proxied(playlistKey, expectSuccess = false) }
-    private val segmentClient by lazy { httpClientProvider.proxied(segmentKey, expectSuccess = false) }
+    private val playlistClientDelegate = lazy { httpClientProvider.proxied(playlistKey, expectSuccess = false) }
+    private val playlistClient by playlistClientDelegate
+    private val segmentClientDelegate = lazy { httpClientProvider.proxied(segmentKey, expectSuccess = false) }
+    private val segmentClient by segmentClientDelegate
     private val hosts get() = currentHosts()
     private var prefetched: MediaWindow? = initialWindow
 
@@ -81,8 +83,10 @@ class XHamsterLiveSegmentedDriver(
     }
 
     override suspend fun close() {
-        httpClientProvider.evict(playlistKey)
-        httpClientProvider.evict(segmentKey)
+        // Resolve creates a candidate driver. If it is discarded before it is opened (quality
+        // probe), it holds no HTTP lease and must not evict the currently recording driver's key.
+        if (playlistClientDelegate.isInitialized()) httpClientProvider.evict(playlistKey)
+        if (segmentClientDelegate.isInitialized()) httpClientProvider.evict(segmentKey)
     }
 
     companion object {

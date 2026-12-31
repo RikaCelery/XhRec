@@ -49,12 +49,14 @@ class ChaturbateSegmentedDriver(
 ) : SegmentedDriver {
     private val playlistKey = "${clientKey}_m3u8"
     private val segmentKey = "${clientKey}_seg"
-    private val playlistClient by lazy {
+    private val playlistClientDelegate = lazy {
         httpClientProvider.impersonated(playlistKey, expectSuccess = false, cookieJarKey = cookieJarKey)
     }
-    private val segmentClient by lazy {
+    private val playlistClient by playlistClientDelegate
+    private val segmentClientDelegate = lazy {
         httpClientProvider.impersonated(segmentKey, expectSuccess = false, cookieJarKey = cookieJarKey)
     }
+    private val segmentClient by segmentClientDelegate
     private var prefetched: MediaWindow? = initialWindow
     private var lastMaxSeq: Long? = initialWindow?.units?.mapNotNull { it.position?.value?.toLongOrNull() }?.maxOrNull()
 
@@ -113,8 +115,10 @@ class ChaturbateSegmentedDriver(
     }
 
     override suspend fun close() {
-        httpClientProvider.evict(playlistKey)
-        httpClientProvider.evict(segmentKey)
+        // A resolved-but-never-opened driver (e.g. a quality-change probe) holds no client
+        // lease. Evicting its shared key would drop the lease of the session still recording.
+        if (playlistClientDelegate.isInitialized()) httpClientProvider.evict(playlistKey)
+        if (segmentClientDelegate.isInitialized()) httpClientProvider.evict(segmentKey)
     }
 
     companion object {

@@ -24,8 +24,8 @@ data class RoomSession(
 )
 
 private data class Intent(val room: Room, val observation: BroadcastObservation?, val force: Boolean, val reactivate: Boolean, val reason: EndReason)
-private data class Ready(val id: Long, val attempt: Long, val source: MediaSource, val activation: PaymentActivation? = null)
-private data class Failed(val id: Long, val attempt: Long, val reason: String, val retry: Boolean = false, val armed: Boolean = false, val paymentRetry: Boolean = false)
+private data class Ready(val id: Long, val attempt: Long, val source: MediaSource, val activation: PaymentActivation? = null, val reconfigure: Boolean = false)
+private data class Failed(val id: Long, val attempt: Long, val reason: String, val retry: Boolean = false, val armed: Boolean = false, val paymentRetry: Boolean = false, val reconfigure: Boolean = false)
 private data class Retry(val id: Long, val attempt: Long)
 private data class PaymentRetry(val id: Long, val attempt: Long)
 private data class Started(val session: SessionKey)
@@ -66,6 +66,8 @@ class SchedulerComponent(
         var preserveCursor = false
         var activeQuality: String? = null
         var effectiveQuality: String? = null
+        var activeTimeline: TimelineKey? = null
+        var activeResource: String? = null
         var retry: Job? = null
         var removed = false
         var precision: String? = null
@@ -179,6 +181,71 @@ class SchedulerComponent(
         entry.preparing = job
     }
 
+    /**
+     * A target-quality edit must not interrupt a stream that resolves to the same actual rendition.
+     * Resolve the new target while the old session keeps recording; [Ready.reconfigure] then
+     * compares the real quality/timeline and only stops the old session when the rendition differs.
+     * This path is public/free only: paid actions keep the existing stop-and-reauthorize flow.
+     */
+    private fun startQualityProbe(entry: Entry) {
+        val room = entry.room
+        val observation = entry.observation
+        val settingsVersion = entry.settingsVersion
+        val observationVersion = entry.observationVersion
+        val attempt = ++nextAttempt
+        entry.attempt = attempt
+        val job = prepScope.launch {
+            var resolved: MediaSource? = null
+            try {
+                val adapter = registry.require(room.channel.key.platform)
+                val authorized = withTimeout(tuning.paymentFlowTimeout) {
+                    authorize(adapter, room, observation, settingsVersion, observationVersion, paidKind = null)
+                }
+                check(authorized.activation == null) { "quality probe must not acquire a paid action" }
+                val source = withTimeout(tuning.playlistFetchTimeout) {
+                    val request = SourceRequest(
+                        room.channel.key, room.settings.quality, authorized.grant, observation, room.settings.sourceOptions
+                    )
+                    when (val result = adapter.media.resolve(request)) {
+                        is SourceResult.Available -> {
+                            resolved = result.source
+                            result.source
+                        }
+                        is SourceResult.Unavailable -> throw DeferredPreparation(result.reason)
+                    }
+                }
+                tell(Ready(room.id, attempt, source, activation = null, reconfigure = true))
+                resolved = null
+            } catch (e: Throwable) {
+                resolved?.let { release(it) }
+                if (e is CancellationException && !isActive) return@launch
+                if (e !is Exception) throw e
+                tell(Failed(room.id, attempt, e.message ?: e.javaClass.simpleName, reconfigure = true))
+            }
+        }
+        entry.preparing = job
+    }
+
+    private fun sameResolvedStream(entry: Entry, candidate: MediaSource): Boolean {
+        val candidateQuality = candidate.quality?.takeIf(String::isNotBlank)
+        if (entry.effectiveQuality != candidateQuality) return false
+        val activeTimeline = entry.activeTimeline
+        val candidateTimeline = candidate.timeline
+        if (activeTimeline != null && candidateTimeline != null && activeTimeline != candidateTimeline) return false
+        if (candidateQuality == null && activeTimeline == null && candidateTimeline == null) {
+            return entry.activeResource == candidate.resource.value
+        }
+        return true
+    }
+
+    private fun restartForQualityProbe(entry: Entry) {
+        entry.checkpoint = null
+        entry.preserveCursor = false
+        entry.restart = eligible(entry)
+        if (entry.control?.stopped == null) entry.control?.stop(EndReason.NewInit)
+        state(entry, SchedulerState.Stopping)
+    }
+
     private suspend fun authorize(
         adapter: PlatformAdapter, room: Room, observation: BroadcastObservation?, settingsVersion: Long, observationVersion: Long,
         paidKind: String?
@@ -262,6 +329,16 @@ class SchedulerComponent(
                     timeLimit = after.timeLimit, sizeLimitBytes = after.sizeLimitBytes
                 ) == after && entry.room.armed == msg.room.armed
                 val qualityChanged = entry.activeQuality != null && entry.activeQuality != msg.room.settings.quality
+                val onlyQualityAndLimits = before.copy(
+                    quality = after.quality, timeLimit = after.timeLimit, sizeLimitBytes = after.sizeLimitBytes
+                ) == after
+                val publicAccess = when (entry.observation?.accessKind) {
+                    null, "public" -> true
+                    else -> false
+                }
+                val qualityProbeOnly = entry.running != null && !changed && msg.room.armed && entry.room.armed &&
+                    !msg.force && !limitsOnly && before.quality != after.quality && onlyQualityAndLimits &&
+                    entry.control?.stopped == null && entry.activation == null && publicAccess
                 val first = !views.containsKey(msg.room.id)
                 if (entry.room.settings != msg.room.settings) entry.settingsVersion++
                 if (old != msg.observation) entry.observationVersion++
@@ -271,6 +348,15 @@ class SchedulerComponent(
                 if (!first && !changed && !configChanged && !msg.force && !retryFailed) return
                 if (limitsOnly && !changed && !msg.force && entry.running != null && entry.control?.stopped == null) {
                     entry.control?.limits?.value = after
+                    return
+                }
+                if (qualityProbeOnly) {
+                    entry.control?.limits?.value = after
+                    entry.retry?.cancel()
+                    entry.retry = null
+                    entry.preparing?.cancel()
+                    entry.preparing = null
+                    startQualityProbe(entry)
                     return
                 }
                 if (changed || configChanged || msg.force || retryFailed) {
@@ -300,6 +386,29 @@ class SchedulerComponent(
             }
             is Ready -> {
                 val entry = entries[msg.id]
+                if (msg.reconfigure) {
+                    if (stopping || entry == null || entry.attempt != msg.attempt || entry.running == null ||
+                        entry.control?.stopped != null || !eligible(entry)) {
+                        release(msg.source)
+                        return
+                    }
+                    entry.preparing = null
+                    val room = entry.room
+                    val foreign = msg.source.timeline?.episode?.channel?.let { it != room.channel.key } == true ||
+                        (entry.observation?.episode != null && msg.source.timeline != null &&
+                            msg.source.timeline.episode != entry.observation?.episode)
+                    val same = !foreign && sameResolvedStream(entry, msg.source)
+                    release(msg.source)
+                    if (same) {
+                        // The requested target now maps to the rendition already being recorded.
+                        // Keep the same session/file and only mark the new target as confirmed.
+                        entry.activeQuality = room.settings.quality
+                        state(entry, SchedulerState.Recording)
+                    } else {
+                        restartForQualityProbe(entry)
+                    }
+                    return
+                }
                 if (stopping || entry == null || entry.attempt != msg.attempt || !eligible(entry)) {
                     release(msg.source)
                     return
@@ -333,6 +442,8 @@ class SchedulerComponent(
                 entry.activation = msg.activation
                 entry.activeQuality = room.settings.quality
                 entry.effectiveQuality = msg.source.quality?.takeIf(String::isNotBlank)
+                entry.activeTimeline = msg.source.timeline
+                entry.activeResource = msg.source.resource.value
                 entry.precision = caps.cut.name
                 entry.checkpoint = null
                 sessionScope.launch {
@@ -349,6 +460,10 @@ class SchedulerComponent(
                 val entry = entries[msg.id] ?: return
                 if (entry.attempt == msg.attempt) {
                     entry.preparing = null
+                    if (msg.reconfigure) {
+                        if (entry.running != null && entry.control?.stopped == null) restartForQualityProbe(entry)
+                        return
+                    }
                     if (msg.armed) {
                         state(entry, SchedulerState.Armed, msg.reason)
                         if (msg.paymentRetry) schedulePaymentRetry(entry)
@@ -380,11 +495,17 @@ class SchedulerComponent(
                 entry.guard.invalidate(msg.session)
                 entry.meter?.cancel()
                 entry.meter = null
+                entry.retry?.cancel()
+                entry.retry = null
+                entry.preparing?.cancel()
+                entry.preparing = null
                 entry.running = null
                 entry.control = null
                 entry.precision = null
                 entry.activeQuality = null
                 entry.effectiveQuality = null
+                entry.activeTimeline = null
+                entry.activeResource = null
                 entry.activation = null
                 val result = msg.result
                 val restart = entry.restart

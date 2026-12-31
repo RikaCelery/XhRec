@@ -850,6 +850,8 @@ class ChaturbateAdapterTest {
         assertEquals(2, ajax.get())
         assertTrue("cb_m3u8_cb" in evicted, "resolution probe client must be evicted before the resolver returns")
         (result.source.driver as SegmentedDriver).close()
+        assertFalse("cb_cb_m3u8" in evicted, "an unused resolved driver must not evict the active recording client")
+        assertFalse("cb_cb_seg" in evicted, "an unused resolved driver must not evict the active recording client")
         a.close()
     }
 
