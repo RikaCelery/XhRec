@@ -162,6 +162,7 @@ class ChaturbateMediaSourceResolver(
             expectSuccess = false,
             cookieJarKey = cookieJarKey
         )
+        try {
         val cmafUrl = if (ctx.cmafEdge) ChaturbateHls.cmafFallbackUrl(ctx.hlsSource) else null
         var entryUrl = cmafUrl ?: ctx.hlsSource
         var entryRes = try {
@@ -268,5 +269,11 @@ class ChaturbateMediaSourceResolver(
                 quality = resolvedQuality
             )
         )
+        } finally {
+            // Probe clients are per-resolution scratch state; the recording driver owns its own
+            // cb_<slug>_m3u8/_seg clients and evicts them on close. Keeping this one forever would
+            // retain a Ktor/OkHttp pool for every channel ever resolved/imported.
+            httpClientProvider.evict("cb_m3u8_$slug")
+        }
     }
 }

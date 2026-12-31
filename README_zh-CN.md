@@ -73,11 +73,11 @@ java -jar build/libs/XhRec-all.jar -p 12340 -f rooms.json -post postprocessor.js
 
 2.x **没有** `-u` / `--users` 选项和 `XHREC_USERS` 变量。账号位于平台配置文件（`xhamsterlive.json`、`chaturbate.json`），见[从 1.x 迁移](#从-1x-迁移)。
 
-Docker Compose（[`docker/docker-compose.yml`](docker/docker-compose.yml)）设置了 `XHREC_OUTPUT`、`XHREC_TMP`、`XHREC_FILE`、`XHREC_POST`、三个平台配置变量，以及可选的 `XHREC_API_TOKEN` / `XHREC_DAILYTOKENS`。入口脚本只执行 `exec java -jar xhrec.jar "$@"`，没有软链接，也没有 `xhrec.json`。
+Docker Compose（[`docker/docker-compose.yml`](docker/docker-compose.yml)）设置了 `XHREC_OUTPUT`、`XHREC_TMP`、`XHREC_FILE`、`XHREC_POST`、三个平台配置变量，以及可选的 `XHREC_API_TOKEN` / `XHREC_DAILYTOKENS` 和下述 JVM 内存预算变量。入口脚本会在 `exec java ... -jar xhrec.jar "$@"` 前加入有界的 JVM 默认参数；没有软链接，也没有 `xhrec.json`。
 
 ## Docker 与部署
 
-`docker/Dockerfile` 分两阶段构建运行镜像：builder 执行 `./gradlew shadowJar`，运行阶段把 `/app/build/libs/*-all.jar` 复制为 `/app/xhrec.jar`；入口脚本为 `exec java -jar xhrec.jar "$@"`。运行镜像包含 ffmpeg 与 tzdata，暴露端口 `8090`。
+`docker/Dockerfile` 分两阶段构建运行镜像：builder 执行 `./gradlew shadowJar`，运行阶段把 `/app/build/libs/*-all.jar` 复制为 `/app/xhrec.jar`；入口脚本默认使用 `-Xms32m -Xmx160m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Dkotlinx.coroutines.scheduler.max.pool.size=8`，再 `exec java ... -jar xhrec.jar "$@"`。运行镜像包含 ffmpeg 与 tzdata，暴露端口 `8090`。
 
 最简单的部署是使用提供的 Compose 文件。相对卷 `./config`、`./recordings`、`./tmp` 按 **Compose 文件所在目录**（`docker/`）解析，因此建议这样启动：
 
@@ -101,6 +101,82 @@ Compose 挂载：
 - `docker/tmp` → `/app/tmp`：`XHREC_TMP=/app/tmp`（下载中的临时文件；封口完成前保留）。
 
 可选 Compose 环境变量（在 `docker/docker-compose.yml` 取消注释或通过本地 override 设置）：`XHREC_API_TOKEN` 保护 API/WebUI（建议用 Docker secret 或受管环境变量）；`XHREC_DAILYTOKENS` 设置全局滚动 24h 付费预算（`0` = 不限）；`XHREC_TLS`、`XHREC_PORT` 覆盖默认值（`true`、`8090`），端口需与发布端口一致。控制台地址为 `https://localhost:8090`（自签名证书）。
+
+### 内存预算与共享 HTTP transport
+
+容器入口显式设置较小的 JVM 内存预算，避免本机实测到的 JVM 默认 4GiB 最大堆/G1 持续扩张。各部分均可在 Compose 环境或本地 override 中覆盖：
+
+| 变量 | 默认值 | 含义 |
+|---|---|---|
+| `XHREC_JAVA_XMS` | `-Xms32m` | 初始提交堆 |
+| `XHREC_JAVA_XMX` | `-Xmx160m` | 最大堆；高码率房间较多时调大 |
+| `XHREC_JAVA_GC` | `-XX:+UseSerialGC` | 单线程 GC，降低 GC 原生内存与线程开销 |
+| `XHREC_JAVA_CPU` | `-XX:ActiveProcessorCount=2` | 限制 JVM GC/编译并行度与探测到的 CPU 数 |
+| `XHREC_JAVA_WORKERS` | `-Dkotlinx.coroutines.scheduler.max.pool.size=8` | 保留 8 个 `Dispatchers.Default` worker 以支持可扩展房间处理（IO 有独立池） |
+| `XHREC_JAVA_OPTS` | 未设置 | 完整替换 JVM 参数（按空白分词）；空字符串 = JVM 原始默认值 |
+| `XHREC_HTTP_MAX_REQUESTS` | `256` | 每个共享 OkHttp Dispatcher 的 `maxRequests` 与 `maxRequestsPerHost`；非法/非正数回退 256 |
+
+`docker/docker-compose.yml` 设置 `mem_limit: 384m`，为原生内存/Metaspace/代码缓存/线程留余量。该限制是容器安全上限，不保证任意负载的 RSS 都低于它；高码率或大房间数请同时调大 `XHREC_JAVA_XMX` 与内存上限，若硬件上 Serial GC 停顿不可接受，可改用 `XHREC_JAVA_OPTS="-Xms64m -Xmx256m -XX:+UseG1GC"`。在 Docker 外直接 `java -jar build/libs/XhRec-all.jar` 不会读取这些变量，请自行显式传入相同参数。
+
+**为什么是 160m 和 workers=8。** t33/t35 重复测试发现 `128m`+8 Default workers 在 128 房合成高载下会非确定性 OOM；`128m`+4 workers 只是把压力转为降低应用并发并抬高 GC 停顿，对数百/数千房间不可扩展。默认保留全部 8 个应用 worker 并用 `160m` 堆余量；网络在途并发在 HTTP transport 层单独设界（见下），而不是限制协程 worker。不得把旧的 `128m/pool8` 默认描述为稳定。
+
+Mac arm64 / Temurin 17 本地实测（进程内合成录制驱动，仅环回、无凭据；`ps` KiB/1024=MiB；走真实 RecorderRuntime/Scheduler/Session/Writer/MseStore/Metric；跳过预览帧不影响录制字节完整性）：
+
+| 场景 | t31 基线（JVM 默认 G1） | 最终默认（`160m/pool8` + MseStore + 共享 HTTP） |
+|---|---|---|
+| 实际 jar、空目录、`/metrics` 热身 12s | 160.7MiB RSS、提交堆约 68MiB、36 线程 | **131.0MiB** 峰值、提交堆约 31MiB、22 线程、GC 总 29ms |
+| 1 个活跃合成房间、512KiB/2s、12s | 未单独测（参考上方空载下限） | **120.8MiB** 峰值、21 线程、9/9 成功、GC 总 29ms |
+| 32 活跃房间、512KiB/2s、32s | 峰值 317.8MiB、提交堆 334MiB、50 线程 | **151.8MiB** 峰值、26 线程、608/608 成功、GC 总 90ms（t33 另有 147–156MiB） |
+| 128 活跃房间、1MiB/2s（t35 最终 3 轮：40s、40s、60s） | 峰值 872.7MiB、提交堆 2.50GiB、103 线程 | **峰值 215.4 / 262.8 / 274.2MiB**、每轮 26 线程、成功 2944/2944/4224、OOM/ERROR 0、GC 总 635/549/742ms |
+| 128 活跃房间、同负载（t33 独立候选 A 3 轮） | — | 224.23 / 256.78 / 280.69MiB，全部健康，GC 总 389.1/672.4/317.2ms，最大停顿 31.0–51.3ms |
+
+**≤200MiB 只针对 warm idle 与典型 32 房负载。** 上述 6 轮健康 `160m/pool8` 高载实测为 **约 215–281MiB**（均值约252MiB），**不是** ≤200MiB 负载，也不作任意/高载 ≤200MiB 的声明。差距来自已提交堆与 JVM 固定的 native/Metaspace/code/线程开销，不是残留 Mse 预览媒体。本机 JVM/native 栈尚未证明可重复的健康高载 ≤200MiB 档位；若这是硬指标，需另立项进一步降低在途网络字节/缓冲区或采用非阻塞 NIO/虚拟线程等方案，并在 Linux 容器/cgroup 与更长真实负载复测。低堆探针（`128m/pool4`、`96m`、`80m`）要么靠降低并发不可扩展，要么出现 OOM/GC 回退，均非默认；`160m` G1 健康但约269–277MiB且线程更多，`192m` 探索性一轮约304MiB，也非默认。
+
+`MseStore`（`/mse/live`）仍是旁路预览，录制不依赖它。只有至少一个 SSE 订阅者的房间保留一个最新媒体段（零观看者 = 零媒体字节常驻）；init/房间元数据在开始与数据两条路径受硬上限（64 房间、每房 init 1MiB/总计 8MiB）；最后订阅者退出立即释放媒体，StreamEnd 释放全部状态。每个慢观看者只有 4 帧队列：满时丢弃较新的媒体帧、保留 init，新 init 清空旧代队列。跳过预览帧不影响写入字节、Writer 队列或最终文件。最终直方图：typical32 `[B`=4.42MB、`RoomState`=32、无 `SegmentEntry`；high128 `[B`=5.05MB、`RoomState`=64、无 `SegmentEntry`（t31 基线 high128 `[B`=132.88MiB、128 个保留段）。
+
+**HTTP 客户端所有权（t37 结构性修复）。** `ClientManager` 将调用方**key 租约**与底层**共享 transport** 分离。transport profile 为 `(direct/proxied/impersonated, http1, expectSuccess, role/pool policy, proxy, impersonated TLS profile + cookieJarKey)`。同 profile 的 key 共享一个 Ktor `HttpClient` 及其 OkHttp engine/Dispatcher/ConnectionPool。Chat 匿名公开房间共享匿名 jar；不同账号 `cookieJarKey` 永远是不同 transport，cookie jar 绝不合并。已 seed/登录 cookie 保留在各自 jar 内，个别 key evict 不丢会话，但不会跨 jar。
+
+- 真实 driver key 分类：`cb_<slug>_m3u8`、`xhlive_<id>_m3u8`、`cb_m3u8_<slug>`、`xhlive_m3u8_<id>` 为 playlist；`xhlive_master_<id>`/`master_*` 为 master；`cb_<slug>_seg`、`xhlive_<id>_seg`、`dl_*` 为 download；`preconfig_*` 为 preconfig；`px_*` 为 proxy。playlist/master/preconfig 使用短池（`maxIdle=4`、keep-alive 30s）、ping 与连接遥测；download/other 使用长池（`maxIdle=16`、5min），不加每请求 listener 开销。probe/master 解析客户端在 resolver `finally` 中 evict。
+- 每个共享 transport 有独立的有界 OkHttp `Dispatcher`：默认 `maxRequests=256`、`maxRequestsPerHost=256`，可由 `XHREC_HTTP_MAX_REQUESTS` 覆盖。排队在 OkHttp 异步 dispatcher 内完成，不阻塞调用方；只限制网络在途调用/线程，不降低房间/协程并行。这是网络侧背压：突发超过上限时请求排队、延迟上升。
+- `removeClient(key)` 只释放该 key 的租约。只要仍有任一 key 租用，transport 保持存活，evict 房间 A 绝不会关闭房间 B 的 client/Dispatcher/Pool；只有最后一个租约才关闭一次，之后新 key 获得新 transport。`ClientManager.close()` 清空全部租约/cookie，并把每个存活 transport 关闭一次。付费 `newSingleShotClient` 保持独立、不缓存不共享。有兄弟租约时强制 evict 不会对共享池 `evictAll()`；坏连接由 OkHttp 在请求失败时丢弃。
+
+**共享 transport 基准**（`docker/network-benchmark.sh`，仅环回 HTTP、无 TLS/凭据；基准 JVM 参数 `Xms64m/Xmx1024m/SerialGC/ActiveCPU2/pool8/NMT` 仅为与 t37 对比，不是产品默认）。每个逻辑 driver key 先顺序热身，然后**所有逻辑客户端并发**发 200ms 延迟请求；随后 evict 一半 key 并再次请求剩余客户端。所有轮次 warm/burst/evict 后均 100% 成功。
+
+| 模式 / 逻辑客户端 | t37 每 key 独立 client 基线（RSS、线程、TCP） | t35 共享 transport（峰值 RSS、线程、TCP） |
+|---|---|---|
+| Direct，32 clients | 128.56MiB、46、32 | 130.38MiB、57、16（小规模噪声；并发突发保留更多活跃线程） |
+| Direct，300 clients | 171.56MiB、315、300 | 169.05MiB、285、16 |
+| Direct，1000 clients | 295.81MiB、1015、1000 | **190.63MiB**、299、16 |
+| Proxied XHLive，32 房 / 64 clients | 143.34MiB、78、64 | **135.31MiB**、85、20 |
+| Proxied XHLive，300 房 / 600 clients | 228.08MiB、615、300 | **211.36MiB**、539、20 |
+| Proxied XHLive，1000 房 / 2000 clients | 448.08MiB、2015、2000 | **250.75MiB**、555、20 |
+| Impersonated Chat，32 房 / 64 clients | 148.17MiB、78、64 | 147.89MiB、86、20 |
+| Impersonated Chat，300 房 / 600 clients | 291.86MiB、615、300 | **221.36MiB**、540、20 |
+| Impersonated Chat，1000 房 / 2000 clients | 662.41MiB、2016、2000 | **261.89MiB**、561、20 |
+
+1000 房最终运行只保留 1–2 个存活 transport、约16–20 条 TCP/FD 总25–29，而非每 key 一个 client/线程/池化 socket；RSS 下降约 direct 35%、proxied 44%、最坏 impersonated 路径61%，线程由约1000/2015/2016降至299/555/561。表中线程在并发突发期间采样：每个饱和 transport 的 OkHttp executor 最多256个在途线程，会保留到其约60s空闲回收期。32 房全并发时因为总共仅64请求同时在途，线程/RSS收益很小甚至有测量噪声；结构性收益在数百/数千逻辑客户端以及有界空闲连接池。以上为环回明文 HTTP 数据；真实 TLS/impersonator native 缓冲、CDN 延迟/失败与 Linux cgroup 计费仍需目标机器复测。网络逻辑客户端规模只实测到1000房；完整 RecorderRuntime 实测到128活跃房。
+
+### 可复现本机内存基准
+
+`docker/memory-benchmark.sh` 构建 jar，编译 `src/test/kotlin/github/rikacelery/v3/benchmark/MemoryLoadHarness.kt` 的进程内合成 harness，仅通过环回端口启动，每秒采样 RSS，并把 `heap_info`、`jstat`、线程转储、类直方图、各房间 `/status`、`/metrics` 与汇总保存在 `/tmp/xhrec-memory-benchmark/results/`。不使用真实平台、外网 socket 或凭据。
+
+```shell
+docker/memory-benchmark.sh --name idle --rooms 0 --seconds 12
+docker/memory-benchmark.sh --name one-room --rooms 1 --segment-bytes 524288 --seconds 12
+docker/memory-benchmark.sh --name typical32
+docker/memory-benchmark.sh --name high128 --rooms 128 --segment-bytes 1048576 --seconds 40
+docker/memory-benchmark.sh --name high128-long --rooms 128 --segment-bytes 1048576 --seconds 60
+docker/memory-benchmark.sh --name baseline-g1 --java-opts ""   # 使用 JVM 原始默认值对照
+```
+
+`GC.class_histogram` 在时间线采样后执行并会触发 Full GC，因此直方图后的 RSS 单独报告，绝不当成稳态峰值。证据同时记录优化前后堆 used/committed 与 GC 次数；直方图中 `[B` 总量与 `MseStore$RoomState`/`SegmentEntry` 数量可证明预览保留修复生效。
+
+`docker/network-benchmark.sh` 构建 test classes/shadowJar，并启动仅环回的 `docker/network-benchmark-server.py`。每个 mode/房间数起独立 JVM，用50ms `ps` 采样峰值 RSS，记录 heap/non-heap、线程数、通过 `lsof` 统计 open FD/TCP、GC 次数/耗时、NMT 摘要、存活 transport/租约及 warm/burst/evict 后成功数：
+
+```shell
+docker/network-benchmark.sh --modes direct,proxied,impersonated --rooms 32,300,1000 --delay 0.2
+# 原始结果：/tmp/xhrec-network-benchmark/results/<mode>-<rooms>.txt
+```
 
 同一配置目录/账号只能运行**一个** XhRec 容器，不要用同一账号或共享配置扩缩容/复制容器。2.x 不自动导入任何 1.x 文件。ManyVids proxy 不是该 Compose 文件中的服务：请用 `docker compose -f tools/manyvids-proxy/docker-compose.yml up -d --build` 单独部署（有自己的 token、网络、镜像与卷）；两个容器共享 Docker network 时，在 XhRec Compose 环境中取消 `XHREC_MANYVIDS_PROXY_URL` / `XHREC_MANYVIDS_PROXY_TOKEN` 的注释，详见 [ManyVids RTC 适配器](#manyvids-rtc-适配器)。
 

@@ -220,6 +220,8 @@ class XHamsterLiveMediaSourceResolver(
             cdnSelector.fetchUrls(masterClient, Kind.MASTER, masterUrls)
         } catch (e: DriverError) {
             return SourceResult.Unavailable(e.message.orEmpty())
+        } finally {
+            httpClientProvider.evict("xhlive_master_$modelId")
         }
         val parsedMaster = try {
             XHamsterLiveM3u8.parseMaster(masterBytes.decodeToString())
@@ -256,6 +258,9 @@ class XHamsterLiveMediaSourceResolver(
             cdnSelector.fetchMedia(probeClient, Kind.PLAYLIST, variantUrl, config.hosts.hlsHosts)
         } catch (e: DriverError) {
             return SourceResult.Unavailable(e.message.orEmpty())
+        } finally {
+            // The driver owns xhlive_<modelId>_{m3u8,seg}; probe/master clients are scratch.
+            httpClientProvider.evict("xhlive_m3u8_$modelId")
         }
         val initialParsed = try {
             XHamsterLiveM3u8.parseMedia(probeBytes.decodeToString(), decryptKey, probeUrl)
