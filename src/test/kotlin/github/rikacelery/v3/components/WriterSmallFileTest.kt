@@ -76,7 +76,15 @@ class WriterSmallFileTest {
 
             assertTrue(published.none { it is WriterFatal })
             assertTrue(published.filterIsInstance<FileReady>().none { it.roomId == 1L })
-            assertEquals(setOf(roomTwoFile), tmpDir.listFiles()?.toSet() ?: emptySet())
+            // Room 1 and room 2 close concurrently on the IO dispatcher. Waiting for room 2's
+            // FileReady does not guarantee room 1's small-file delete has finished yet.
+            val deadline = System.currentTimeMillis() + 5_000
+            var remaining = tmpDir.listFiles()?.toSet() ?: emptySet()
+            while (remaining != setOf(roomTwoFile) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+                remaining = tmpDir.listFiles()?.toSet() ?: emptySet()
+            }
+            assertEquals(setOf(roomTwoFile), remaining)
         } finally {
             writer.stop()
             tmpDir.deleteRecursively()

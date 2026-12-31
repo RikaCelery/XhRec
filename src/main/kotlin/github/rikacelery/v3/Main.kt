@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.channels.Channel
 import org.apache.commons.cli.DefaultParser
 import org.apache.commons.cli.Options
+import org.slf4j.LoggerFactory
 import java.io.File
 import java.util.ServiceLoader
 
@@ -36,6 +37,8 @@ class RecorderRuntime(
     )
     val requests = RequestBus(bus, scope)
     val preview = PreviewComponent(registry, config.tmpDir)
+    private val tmpDir = config.tmpDir
+    private val recoveryMinBytes = minOutputBytes
     private val modelDir = File(config.configPath).absoluteFile.parentFile
     private val sampleInterval = tuning.previewSampleInterval
     private val accountRefreshInterval = tuning.accountRefreshInterval
@@ -64,6 +67,15 @@ class RecorderRuntime(
 
     suspend fun start() {
         check(requests.awaitSubscribed())
+        val recovered = try {
+            recoverPendingPostprocessing(tmpDir, recoveryMinBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LoggerFactory.getLogger(RecorderRuntime::class.java)
+                .warn("Failed to scan pending recordings for postprocessing: {}", e.javaClass.simpleName)
+            emptyList()
+        }
         PredictionEngine.start(scope, modelDir)
         processors.start()
         for (component in actors) {
@@ -72,6 +84,19 @@ class RecorderRuntime(
             check(component.awaitSubscribed()) { "Startup failed: ${component.name}" }
         }
         predictions.start()
+        if (recovered.isNotEmpty()) {
+            val rooms = try {
+                requests.request<List<Room>>(GetRooms)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val ready = recovered.map { it.toFileReady(rooms) }
+            ready.forEach { readyFiles.trySend(it) }
+            LoggerFactory.getLogger(RecorderRuntime::class.java)
+                .info("Queued {} recovered recording(s) for postprocessing", ready.size)
+        }
         sampling = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 val sessions = scheduler.snapshot()

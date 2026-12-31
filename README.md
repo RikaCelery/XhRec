@@ -942,6 +942,23 @@ Template variables available in `move` destinations and `shell` arguments: `{{RO
 `{{RECORD_DURATION_STR}}`, `{{RECORD_QUALITY}}`, `{{INPUT_ABS}}`, `{{INPUT_DIR}}`, `{{INPUT_NAME}}`,
 `{{INPUT_NAME_NOEXT}}`, `{{TOTAL_FRAMES}}`, `{{TOTAL_FRAMES_GUESS}}`.
 
+### Startup recovery
+
+Before starting writers, XhRec scans the root of `XHREC_TMP` for leftover recordings from a previous
+run: finalized files with a duration suffix and interrupted `-init` files. Interrupted files at least
+as large as the minimum output size are sealed using their last-modified time as the end time and
+renamed with a duration suffix. Every candidate (oldest first) is queued at startup into the normal
+post-processing pipeline asynchronously, so it follows the configured processors exactly like a
+newly closed recording.
+
+Room id/start time/duration are parsed from v1/v2 recording names; the room name and quality are
+enriched from the current room catalog when available. Hidden files, empty/too-small files,
+unrecognized names, sidecars and `.fixed` outputs are ignored. Because the original temp file stays
+until post-processing succeeds, a failed processor is retried on the next restart. Built-in
+`fix_stamp` and `slice` overwrite existing outputs on retry, and `move` overwrites its destination;
+custom `shell` processors should likewise tolerate replay. Files already moved out of the temp
+directory are not scanned.
+
 Example:
 
 ```json
