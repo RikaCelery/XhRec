@@ -783,6 +783,8 @@ class XHamsterLiveAdapterTest {
         assertTrue("xhlive_master_42" in evicted, "master probe client must be released after resolution")
         assertTrue("xhlive_m3u8_42" in evicted, "variant probe client must be released after resolution")
         (result.source.driver as SegmentedDriver).close()
+        assertFalse("xhlive_42_m3u8" in evicted, "an unused resolved driver must not evict the active recording client")
+        assertFalse("xhlive_42_seg" in evicted, "an unused resolved driver must not evict the active recording client")
         a.close()
     }
 }
