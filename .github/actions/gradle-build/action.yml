@@ -1,5 +1,5 @@
 name: Test and package XhRec
-description: Shared Java setup, Gradle validation, tests, and release artifacts.
+description: Shared Java setup, compiler warning gate, tests, and release artifacts.
 
 runs:
   using: composite
@@ -23,9 +23,29 @@ runs:
       shell: bash
       run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
+    # Compile from scratch exactly once so the warning baseline sees every compiler warning.
+    # The same Gradle invocation runs the tests and builds both ShadowJars.
     - name: Test and build ShadowJar
+      id: gradle-build
       shell: bash
-      run: ./gradlew check shadowJar --no-daemon --build-cache --stacktrace
+      run: |
+        set -o pipefail
+        ./gradlew clean check shadowJar --no-daemon --no-build-cache --console=plain --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
+
+    - name: Check compiler warnings
+      if: ${{ !cancelled() && (steps.gradle-build.outcome == 'success' || steps.gradle-build.outcome == 'failure') }}
+      shell: bash
+      run: python3 .github/scripts/check_compile_warnings.py --log "$RUNNER_TEMP/gradle-build.log"
+
+    - name: Upload the warning list
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: compile-warnings
+        path: build/compile-warnings.txt
+        if-no-files-found: ignore
+        retention-days: 7
+        overwrite: true
 
     - name: Upload test reports
       if: ${{ !cancelled() }}

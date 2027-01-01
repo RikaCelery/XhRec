@@ -1,6 +1,7 @@
-name: Build and Publish ShadowJar Pre-release
+name: CI
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -8,10 +9,10 @@ on:
 permissions:
   contents: read
 
-# Keep an active release update intact; newer pushes replace only the pending run.
+# Cancel obsolete PR checks, but never interrupt a main release update.
 concurrency:
-  group: dev-build-${{ github.repository }}
-  cancel-in-progress: false
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
@@ -23,14 +24,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test release publishing logic
+        run: python3 .github/scripts/test_publish_dev_build.py
+
       - name: Test and package
         uses: ./.github/actions/gradle-build
 
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Serialize updates to the shared release, including reruns of the former workflow.
+    concurrency:
+      group: dev-build-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
