@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "github.rikacelery"
-version = "2.0.0-rc.8"
+version = "2.0.0"
 kotlin {
     jvmToolchain(17)
 }

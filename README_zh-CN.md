@@ -792,7 +792,18 @@ state=Armed->Preparing reason=… attempt=…`）；`roomId`/模型名仍经过�
 
 ## 从 1.x 迁移
 
-**没有自动迁移**。保留旧文件作参考，并重建 2.x 文件：
+**没有自动迁移**，但正式版 Release 附带 `migrate-v1-to-v2.py` 迁移辅助脚本（仓库路径 `tools/migrate-v1-to-v2.py`）。它会读取旧目录的 `list.conf`、`users.txt`、`xhrec.json`，只在新的输出目录生成 `xhamsterlive.json` / `migration-plan.json` / `v2.env` / `MIGRATION-README.txt`，不会修改旧文件或直接覆盖 `rooms.json`。先检查生成结果并确认账号/密钥后，再用 `--apply` 通过运行中的 2.x API 创建房间（由 2.x 解析平台频道 ID）：
+
+```bash
+# 1) 离线生成并审阅（0600 权限，不碰旧目录）
+python3 migrate-v1-to-v2.py --v1-dir /old/xhrec-config --out /tmp/xhrec-v2-migration
+# 2) 在 2.x 使用生成的 xhamsterlive.json / v2.env 启动后，应用房间与日志等级/脱敏
+python3 migrate-v1-to-v2.py --v1-dir /old/xhrec-config --out /tmp/xhrec-v2-migration --force \
+  --apply --insecure --server https://localhost:8090
+# 如 API 需要鉴权，追加 --token "$XHREC_API_TOKEN"
+```
+
+脚本默认拒绝覆盖已有输出；旧付费开关、账号 cookie、上限和花费历史不会静默生效，迁移后请逐项检查输出中的警告并验证。也可以继续按下面的表手工重建 2.x 文件：
 
 | 1.x | 2.x 替代 |
 |---|---|
