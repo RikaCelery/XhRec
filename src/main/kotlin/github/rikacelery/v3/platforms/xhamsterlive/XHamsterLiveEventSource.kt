@@ -2,6 +2,7 @@ package github.rikacelery.v3.platforms.xhamsterlive
 
 import github.rikacelery.v3.platform.BroadcastObservation
 import github.rikacelery.v3.platform.ChannelKey
+import github.rikacelery.v3.platform.PlatformLiveMessage
 import github.rikacelery.v3.platform.PlatformEventSource
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HostFailover
@@ -15,6 +16,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.transform
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -40,7 +43,7 @@ class XHamsterLiveEventSource(
 
     private val seq = AtomicInteger(0)
 
-    override fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation> = channelFlow {
+    private fun subscribeStream(channels: Set<ChannelKey>, topics: List<String>): Flow<String> = channelFlow {
         if (channels.isEmpty()) return@channelFlow
         val token = apiClient.fetchGuestWsToken()
         val host = failover.currentHost() ?: throw IOException("no WebSocket host configured")
@@ -50,7 +53,7 @@ class XHamsterLiveEventSource(
             client.webSocket(wsUrlBuilder(host)) {
                 send(Frame.Text("""{"connect":{"token":"$token","name":"js"},"id":${seq.incrementAndGet()}}"""))
                 for ((index, channel) in channels.withIndex()) {
-                    for (topic in STATUS_TOPICS) {
+                    for (topic in topics) {
                         send(Frame.Text("""{"subscribe":{"channel":"$topic@${channel.nativeId}"},"id":${seq.incrementAndGet()}}"""))
                     }
                     if (index < channels.size - 1 && subscribeChannelDelayMs > 0) delay(subscribeChannelDelayMs)
@@ -65,9 +68,7 @@ class XHamsterLiveEventSource(
                     }
                     for (line in text.lines()) {
                         if (line.isBlank()) continue
-                        for (obs in parsePushFrame(line, channels, episodeTracker, versionGen)) {
-                            send(obs)
-                        }
+                        send(line)
                     }
                 }
             }
@@ -82,6 +83,14 @@ class XHamsterLiveEventSource(
         }
     }.flowOn(ioDispatcher)
 
+    override fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation> =
+        subscribeStream(channels, STATUS_TOPICS).transform { line ->
+            for (obs in parsePushFrame(line, channels, episodeTracker, versionGen)) emit(obs)
+        }
+
+    override fun observeMessages(channels: Set<ChannelKey>): Flow<PlatformLiveMessage> =
+        subscribeStream(channels, RECORDING_TOPICS).mapNotNull { line -> parseMessageFrame(line, channels) }
+
     companion object {
         val STATUS_TOPICS = listOf(
             "broadcastChanged",
@@ -91,6 +100,36 @@ class XHamsterLiveEventSource(
             "streamChanged",
             "broadcastSettingsChanged"
         )
+
+        /**
+         * Full topic set v1 subscribed while a room was recording. These feed the `.event`
+         * sidecar used by external cutters; idle rooms only need STATUS_TOPICS.
+         */
+        val RECORDING_TOPICS = listOf(
+            "userBanned", "broadcastChanged", "streamChanged",
+            "newChatMessage", "newTip", "userJoined", "userLeft",
+            "broadcastStarted", "broadcastStopped", "broadcastSettingsChanged",
+            "modelShowed", "modelChanged", "moodChanged", "goalUpdated",
+            "lovenseLevelChanged", "lovenseStatus", "modelAwayChanged",
+            "groupShow",
+            "modelDiscountActivated", "modelStatusChanged", "topicChanged",
+            "tipMenuUpdated", "goalChanged", "userUpdated",
+            "interactiveToyStatusChanged", "deleteChatMessages",
+            "tipMenuLanguageDetected", "fanClubUpdated", "modelAppUpdated",
+            "newKing",
+            "privateStartedV3", "privateEndedV3"
+        )
+
+        internal fun parseMessageFrame(rawLine: String, subscribed: Set<ChannelKey>): PlatformLiveMessage? {
+            val json = runCatching { Json.parseToJsonElement(rawLine).jsonObject }.getOrNull() ?: return null
+            val push = json["push"]?.jsonObject ?: return null
+            val channelField = push["channel"]?.jsonPrimitive?.contentOrNull ?: return null
+            val topic = channelField.substringBefore("@")
+            val nativeId = channelField.substringAfter("@", "")
+            val key = subscribed.firstOrNull { it.nativeId == nativeId } ?: return null
+            val data = push["pub"]?.jsonObject?.get("data")?.jsonObject ?: return null
+            return PlatformLiveMessage(key, topic, data)
+        }
 
         internal fun parsePushFrame(
             rawLine: String,

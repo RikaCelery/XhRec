@@ -20,14 +20,7 @@ class FixStampProcessor(private val destinationFolder: File) : Processor() {
         )
         withContext(Dispatchers.IO) { input.delete() }
 
-        val eventFile = input.parentFile.resolve(input.name + ".event")
-        if (eventFile.exists()) {
-            val destEvent = File(destinationFolder, output.name + ".event")
-            withContext(Dispatchers.IO) {
-                eventFile.copyTo(destEvent, overwrite = true)
-                eventFile.delete()
-            }
-        }
+        withContext(Dispatchers.IO) { moveAttachmentFiles(input, output) }
         return listOf(output)
     }
 }

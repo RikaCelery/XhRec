@@ -28,6 +28,8 @@ import io.ktor.http.headersOf
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -440,6 +442,23 @@ class XHamsterLiveAdapterTest {
                 setOf(ch), tracker, version
             ).isEmpty()
         )
+    }
+
+    @Test
+    fun `event source parses full live messages for the recording sidecar`() {
+        val ch = ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "42")
+        val raw = """{"push":{"channel":"newChatMessage@42","pub":{"data":{"message":{"type":"text","details":{"body":"hello"}}}}}}"""
+        val msg = assertNotNull(XHamsterLiveEventSource.parseMessageFrame(raw, setOf(ch)))
+        assertEquals(ch, msg.channel)
+        assertEquals("newChatMessage", msg.type)
+        assertEquals(
+            "hello",
+            msg.data["message"]?.jsonObject?.get("details")?.jsonObject?.get("body")?.jsonPrimitive?.content
+        )
+        assertNull(XHamsterLiveEventSource.parseMessageFrame(raw, setOf(ChannelKey(XHAMSTERLIVE_PLATFORM_ID, "99"))))
+        assertTrue("newChatMessage" in XHamsterLiveEventSource.RECORDING_TOPICS)
+        assertTrue("goalChanged" in XHamsterLiveEventSource.RECORDING_TOPICS)
+        assertTrue("interactiveToyStatusChanged" in XHamsterLiveEventSource.RECORDING_TOPICS)
     }
 
     @Test
