@@ -40,7 +40,15 @@ data class ChaturbateRoomContext(
     val hlsSource: String,
     val cmafEdge: Boolean = false,
     val broadcasterUsername: String? = null,
-    val restricted: Boolean = false
+    val restricted: Boolean = false,
+    val roomUid: String? = null,
+)
+
+data class ChaturbateAblyAuth(
+    val token: String,
+    val channels: Map<String, String>,
+    val host: String,
+    val fallbackHosts: List<String> = emptyList(),
 )
 
 class ChaturbateApiClient(
@@ -248,8 +256,118 @@ class ChaturbateApiClient(
             hlsSource = hlsSource,
             cmafEdge = json["cmaf_edge"]?.jsonPrimitive?.booleanOrNull ?: false,
             broadcasterUsername = json["broadcaster_username"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
-            restricted = ChaturbateStatus.isPublic(roomStatus) && hlsSource.isBlank()
+            restricted = ChaturbateStatus.isPublic(roomStatus) && hlsSource.isBlank(),
+            roomUid = json["room_uid"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
         )
+    }
+
+    /** Resolve the stable room uid used by Chaturbate's Ably push channels. */
+    suspend fun fetchRoomUid(slug: String, cookieJarKey: String = CHATURBATE_ANONYMOUS_COOKIE_JAR): String? {
+        checkCooldown()
+        val client = apiClient(cookieJarKey)
+        val tried = HashSet<String>()
+        repeat(failover.hosts.size.coerceAtLeast(1)) {
+            val host = failover.currentHost() ?: return null
+            if (!tried.add(host)) return null
+            val referer = apiUrl(host, "$slug/")
+            try {
+                val ctx = fetchContextPrimary(client, host, slug, "", referer)
+                val uid = ctx?.roomUid
+                if (uid != null) {
+                    failover.markSuccess(host)
+                    return uid
+                }
+                failover.markFailure(host)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ModelNotFoundException) {
+                throw e
+            } catch (e: ChaturbateRateLimitException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn("chaturbate host {} room uid failed: {}", host, e.javaClass.simpleName)
+                failover.markFailure(host)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Obtain an Ably access token for recording-room event topics. Anonymous is sufficient for
+     * public room events; the room page supplies the CSRF token used by push_service/auth.
+     */
+    suspend fun fetchAblyAuth(
+        csrfSlug: String,
+        roomUids: Collection<String>,
+        cookieJarKey: String = CHATURBATE_ANONYMOUS_COOKIE_JAR,
+    ): ChaturbateAblyAuth? {
+        if (roomUids.isEmpty()) return null
+        checkCooldown()
+        val client = apiClient(cookieJarKey)
+        val tried = HashSet<String>()
+        val topics = buildJsonObject {
+            for (uid in roomUids.distinct()) {
+                for (topic in ChaturbateEventSource.ROOM_TOPICS) {
+                    put("$topic#$topic:$uid", buildJsonObject { put("broadcaster_uid", uid) })
+                }
+            }
+        }
+        repeat(failover.hosts.size.coerceAtLeast(1)) {
+            val host = failover.currentHost() ?: return null
+            if (!tried.add(host)) return null
+            val origin = baseUrlBuilder(host).trimEnd('/')
+            val referer = "$origin/$csrfSlug/"
+            try {
+                val page = client.get(referer) {
+                    header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
+                    header(HttpHeaders.Accept, "text/html,application/xhtml+xml")
+                }
+                val html = page.bodyAsChannel().toByteArray().decodeToString()
+                if (page.status.value !in 200..299) {
+                    failover.markFailure(host)
+                    return@repeat
+                }
+                val csrf = Regex("csrftoken:\\s*'([^']+)'").find(html)?.groupValues?.get(1).orEmpty()
+                val response = client.post(apiUrl(host, "push_service/auth/")) {
+                    header(HttpHeaders.UserAgent, CHATURBATE_BROWSER_UA)
+                    header(HttpHeaders.Origin, origin)
+                    header(HttpHeaders.Referrer, referer)
+                    header("X-Requested-With", "XMLHttpRequest")
+                    header("X-CSRFToken", csrf)
+                    header(HttpHeaders.Accept, "application/json")
+                    setBody(TextContent(
+                        Parameters.build {
+                            append("presence_id", "-xhrec" + System.currentTimeMillis())
+                            append("topics", topics.toString())
+                            append("backend", "a")
+                        }.formUrlEncode(),
+                        ContentType.Application.FormUrlEncoded
+                    ))
+                }
+                val body = response.bodyAsChannel().toByteArray().decodeToString()
+                if (response.status.value !in 200..299) {
+                    failover.markFailure(host)
+                    return@repeat
+                }
+                val json = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@repeat
+                val token = json["token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank) ?: return@repeat
+                val channels = (json["channels"] as? JsonObject)?.mapNotNull { (key, value) ->
+                    value.jsonPrimitive.contentOrNull?.let { key to it }
+                }?.toMap().orEmpty()
+                val settings = json["settings"] as? JsonObject
+                val realtimeHost = settings?.get("host")?.jsonPrimitive?.contentOrNull
+                    ?.takeIf(String::isNotBlank) ?: return@repeat
+                val fallbacks = (settings["fallback_hosts"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+                failover.markSuccess(host)
+                return ChaturbateAblyAuth(token, channels, realtimeHost, fallbacks)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn("chaturbate ably auth failed on {}: {}", host, e.javaClass.simpleName)
+                failover.markFailure(host)
+            }
+        }
+        return null
     }
 
     private suspend fun fetchEdgeHlsAjax(
