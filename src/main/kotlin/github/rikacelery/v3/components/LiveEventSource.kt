@@ -4,6 +4,7 @@ import github.rikacelery.v3.core.*
 import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.utils.LogSafe
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.collect
@@ -50,7 +51,11 @@ class LiveEventSource(
             if (group in subscriptions) continue
             val source = registry[group.first().platform]?.events ?: continue
             val job = scope.launch {
+                val platform = group.first().platform.value
                 var backoff = tuning.webSocketReconnectInitial
+                var consecutiveFailures = 0
+                var reportedFailure = false
+                var announced = false
                 while (isActive) {
                     var connected = false
                     var error: String? = null
@@ -58,6 +63,13 @@ class LiveEventSource(
                         source.observe(group.toSet()).collect {
                             if (isActive && it.channel in group) {
                                 if (!connected) {
+                                    if (reportedFailure) {
+                                        logger.info("platform={} scope=liveEvents event=subscription_recovered rooms={} attempts={}", platform, group.size, consecutiveFailures)
+                                    } else if (!announced) {
+                                        logger.info("platform={} scope=liveEvents event=subscription_connected rooms={}", platform, group.size)
+                                    }
+                                    announced = true
+                                    reportedFailure = false
                                     for (key in group) events.publish(SubscriptionChanged(key, true))
                                 }
                                 connected = true
@@ -65,13 +77,21 @@ class LiveEventSource(
                                 backoff = tuning.webSocketReconnectInitial
                             }
                         }
+                        announced = false
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         error = e.javaClass.simpleName
-                        logger.warn("Subscription failed for platform {}: {}", group.first().platform.value, error)
+                        consecutiveFailures++
+                        if (!reportedFailure) {
+                            logger.warn("platform={} scope=liveEvents event=subscription_failed rooms={} attempt={} errorClass={}", platform, group.size, consecutiveFailures, error)
+                            reportedFailure = true
+                        } else {
+                            logger.debug("platform={} scope=liveEvents event=subscription_failed rooms={} attempt={} errorClass={} backoffMs={}", platform, group.size, consecutiveFailures, error, backoff.inWholeMilliseconds)
+                        }
                         // Polling continues independently while the subscription reconnects.
                     }
+                    if (!connected) consecutiveFailures++
                     for (key in group) events.publish(SubscriptionChanged(key, false, error))
                     delay(backoff)
                     backoff = (backoff * 2).coerceAtMost(tuning.webSocketReconnectMax)
@@ -102,10 +122,25 @@ class LiveEventSource(
                     if (group in jobs) continue
                     val source = registry[group.first().platform]?.events ?: continue
                     jobs[group] = launch {
+                        val platform = group.first().platform.value
                         var backoff = tuning.webSocketReconnectInitial
+                        var consecutiveFailures = 0
+                        var reportedFailure = false
+                        var announced = false
                         while (isActive) {
+                            var connected = false
                             try {
                                 source.observeMessages(group.toSet()).collect { msg ->
+                                    if (!connected) {
+                                        if (reportedFailure) {
+                                            logger.info("platform={} scope=liveEvents event=attachment_recovered rooms={} attempts={}", platform, group.size, consecutiveFailures)
+                                        } else if (!announced) {
+                                            logger.info("platform={} scope=liveEvents event=attachment_connected rooms={}", platform, group.size)
+                                        }
+                                        announced = true
+                                        reportedFailure = false
+                                    }
+                                    connected = true
                                     val roomId = roomsById.values.firstOrNull { it.channel.key == msg.channel }?.id
                                         ?: return@collect
                                     val line = buildJsonObject {
@@ -117,12 +152,21 @@ class LiveEventSource(
                                         RecordingAttachment(roomId, extension = "event", bytes = line.encodeToByteArray())
                                     )
                                 }
+                                announced = false
                                 backoff = tuning.webSocketReconnectInitial
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                logger.warn("Recording attachment stream failed for platform {}: {}", group.first().platform.value, e.javaClass.simpleName)
+                                connected = false
+                                consecutiveFailures++
+                                if (!reportedFailure) {
+                                    logger.warn("platform={} scope=liveEvents event=attachment_failed rooms={} attempt={} errorClass={}", platform, group.size, consecutiveFailures, LogSafe.errorClass(e))
+                                    reportedFailure = true
+                                } else {
+                                    logger.debug("platform={} scope=liveEvents event=attachment_failed rooms={} attempt={} errorClass={} backoffMs={}", platform, group.size, consecutiveFailures, LogSafe.errorClass(e), backoff.inWholeMilliseconds)
+                                }
                             }
+                            if (!connected) consecutiveFailures++
                             delay(backoff)
                             backoff = (backoff * 2).coerceAtMost(tuning.webSocketReconnectMax)
                         }

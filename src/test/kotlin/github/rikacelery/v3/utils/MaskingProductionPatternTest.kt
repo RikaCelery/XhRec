@@ -157,7 +157,215 @@ class MaskingProductionPatternTest {
         SensitiveStringRegistry.enabled = false
         try {
             val rendered = render("roomId=$roomId fetching $playlistUrl")
-            assertEquals(true, rendered.contains(streamToken), "with masking off the operator asked for raw lines")
+            assertTrue(rendered.contains("roomId=$roomId"), "mask off must keep room identifiers raw: $rendered")
+            assertTrue(rendered.contains(streamToken), "mask off must keep aclAuth raw: $rendered")
+            assertTrue(rendered.contains(streamKey), "mask off must keep pkey raw: $rendered")
+            assertTrue(rendered.contains(playlistUrl), "mask off must keep the original URL intact: $rendered")
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `production pattern masks every cookie pair with mask on and preserves the raw header with mask off`() {
+        val previous = SensitiveStringRegistry.enabled
+        val message = "request failed Cookie: sid=SECRET_C1; other=SECRET_C2; csrftoken=SECRET_CSRF " +
+            "nextField=KEEP_ME cookie=\"sid=SECRET_C3; other=SECRET_C4\"; tail=KEEP_TAIL"
+        val secrets = listOf("SECRET_C1", "SECRET_C2", "SECRET_CSRF", "SECRET_C3", "SECRET_C4")
+        try {
+            SensitiveStringRegistry.enabled = true
+            val masked = render(message)
+            for (secret in secrets) assertFalse(masked.contains(secret), "cookie value leaked with mask=true: $masked")
+            assertTrue(masked.contains("Cookie: ***"), masked)
+            assertTrue(masked.contains("nextField=KEEP_ME"), "the field after the Cookie header must survive: $masked")
+            assertTrue(masked.contains("tail=KEEP_TAIL"), "the field after the quoted cookie must survive: $masked")
+
+            SensitiveStringRegistry.enabled = false
+            val raw = render(message)
+            for (secret in secrets) assertTrue(raw.contains(secret), "mask off must preserve raw cookie value $secret: $raw")
+            assertTrue(raw.contains("Cookie: sid=SECRET_C1; other=SECRET_C2; csrftoken=SECRET_CSRF"), raw)
+            assertTrue(raw.contains("nextField=KEEP_ME"), raw)
+            assertFalse(raw.contains("Cookie: ***"), raw)
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `production pattern masks AWS Google and CDN signed URLs with mask on and preserves raw with mask off`() {
+        val previous = SensitiveStringRegistry.enabled
+        val aws = "https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&" +
+            "X-Amz-Credential=SECRET_AMZ_CRED&X-Amz-Security-Token=SECRET_AMZ_SESSION&X-Amz-Signature=SECRET_AMZ_SIG"
+        val google = "https://storage.googleapis.com/obj?X-Goog-Credential=SECRET_GOOG_CRED&" +
+            "X-Goog-Signature=SECRET_GOOG_SIG&X-Goog-Security-Token=SECRET_GOOG_SESSION&GoogleAccessId=SECRET_GACCESS"
+        val cdn = "https://cdn.example/path?Key-Pair-Id=SECRET_KPI&Policy=SECRET_POLICY&Signature=SECRET_SIG&Credential=SECRET_CRED"
+        val message = "fetch $aws $google $cdn Authorization: Bearer SECRET_AUTH Set-Cookie: sid=SECRET_SET " +
+            "csrfToken=SECRET_CSRF csrfTimestamp=SECRET_TS modelToken=SECRET_MODEL"
+        val secrets = listOf(
+            "SECRET_AMZ_CRED", "SECRET_AMZ_SESSION", "SECRET_AMZ_SIG",
+            "SECRET_GOOG_CRED", "SECRET_GOOG_SIG", "SECRET_GOOG_SESSION", "SECRET_GACCESS",
+            "SECRET_KPI", "SECRET_POLICY", "SECRET_SIG", "SECRET_CRED",
+            "SECRET_AUTH", "SECRET_SET", "SECRET_CSRF", "SECRET_TS", "SECRET_MODEL"
+        )
+        try {
+            SensitiveStringRegistry.enabled = true
+            val masked = render(message)
+            for (secret in secrets) assertFalse(masked.contains(secret), "credential $secret leaked with mask=true: $masked")
+            assertTrue(masked.contains("Authorization: ***"), masked)
+            assertTrue(masked.contains("Set-Cookie: ***"), masked)
+
+            SensitiveStringRegistry.enabled = false
+            val raw = render(message)
+            for (secret in secrets) assertTrue(raw.contains(secret), "mask off must preserve raw credential $secret: $raw")
+            assertTrue(raw.contains(aws) && raw.contains(google) && raw.contains(cdn), "mask off must preserve complete raw URLs: $raw")
+            assertTrue(raw.contains("Authorization: Bearer SECRET_AUTH"), raw)
+            assertFalse(raw.contains("Authorization: ***"), raw)
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `mask on redacts Actor and Writer throwable stacks while mask off preserves raw exception text and frames`() {
+        val previous = SensitiveStringRegistry.enabled
+        val account = "SECRET_REGISTERED_ACCOUNT_${System.nanoTime()}"
+        SensitiveStringRegistry.mask(account)
+        val aws = "https://bucket.s3.amazonaws.com/key?X-Amz-Credential=SECRET_AMZ_CRED&X-Amz-Signature=SECRET_AMZ_SIG"
+        val failure = IllegalStateException(
+            "GET $aws account=$account roomId=$roomId token=SECRET_TOKEN modelToken=SECRET_MODEL " +
+                "csrfToken=SECRET_CSRF2 csrfTimestamp=SECRET_TS Authorization: Bearer SECRET_AUTH " +
+                "Cookie: sid=SECRET_C1; other=SECRET_C2; csrftoken=SECRET_CSRF Set-Cookie: sid=SECRET_SET"
+        )
+        val secrets = listOf(
+            "SECRET_AMZ_CRED", "SECRET_AMZ_SIG", "SECRET_AUTH", "SECRET_SET",
+            "SECRET_C1", "SECRET_C2", "SECRET_CSRF", "SECRET_TOKEN", "SECRET_MODEL",
+            "SECRET_CSRF2", "SECRET_TS", account
+        )
+        try {
+            SensitiveStringRegistry.enabled = true
+            val maskedActor = render(
+                "actor=LoggingActor scope=actor event=unhandled_error msgType=AddRoom errorClass=IllegalStateException",
+                failure
+            )
+            val maskedWriter = render(
+                "roomId=$roomId platform=- scope=writer event=file_open_failed fileKey=1/0 errorClass=IllegalStateException",
+                failure
+            )
+            for (rendered in listOf(maskedActor, maskedWriter)) {
+                for (secret in secrets + roomId.toString()) {
+                    assertFalse(rendered.contains(secret), "mask=true throwable leaked $secret: $rendered")
+                }
+                assertTrue(rendered.contains("java.lang.IllegalStateException"), "exception class must survive mask on: $rendered")
+                assertTrue(rendered.contains("MaskingProductionPatternTest"), "project stack frame must survive mask on: $rendered")
+            }
+
+            SensitiveStringRegistry.enabled = false
+            val rawActor = render(
+                "actor=LoggingActor scope=actor event=unhandled_error msgType=AddRoom errorClass=IllegalStateException",
+                failure
+            )
+            val rawWriter = render(
+                "roomId=$roomId platform=- scope=writer event=file_open_failed fileKey=1/0 errorClass=IllegalStateException",
+                failure
+            )
+            for (rendered in listOf(rawActor, rawWriter)) {
+                for (secret in secrets + roomId.toString()) {
+                    assertTrue(rendered.contains(secret), "mask=false must preserve raw throwable value $secret: $rendered")
+                }
+                assertTrue(rendered.contains("GET $aws"), "mask=false must keep raw AWS URL in exception: $rendered")
+                assertTrue(rendered.contains("Authorization: Bearer SECRET_AUTH"), rendered)
+                assertTrue(rendered.contains("Cookie: sid=SECRET_C1; other=SECRET_C2; csrftoken=SECRET_CSRF"), rendered)
+                assertTrue(rendered.contains("java.lang.IllegalStateException"), rendered)
+                assertTrue(rendered.contains("MaskingProductionPatternTest"), rendered)
+            }
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `mask on redacts quoted JSON keys and values while preserving following keys and plain fields`() {
+        val previous = SensitiveStringRegistry.enabled
+        val json = """{"token":"SECRET_JSON1","csrfToken":"SECRET_JSON2","modelToken":"SECRET_JSON3",""" +
+            """"Authorization":"Bearer SECRET_JSON_AUTH","X-Amz-Credential":"SECRET_JSON_AWS","X-Goog-Signature":"SECRET_JSON_GOOG"}""" +
+            " nextField=KEEP_JSON"
+        val plain = "token=SECRET_PLAIN1 csrfToken=SECRET_PLAIN2 modelToken=\"SECRET_PLAIN3\" nextField=KEEP_PLAIN"
+        val secrets = listOf(
+            "SECRET_JSON1", "SECRET_JSON2", "SECRET_JSON3", "SECRET_JSON_AUTH", "SECRET_JSON_AWS", "SECRET_JSON_GOOG",
+            "SECRET_PLAIN1", "SECRET_PLAIN2", "SECRET_PLAIN3"
+        )
+        try {
+            SensitiveStringRegistry.enabled = true
+            val maskedJson = render(json)
+            for (secret in secrets.take(6)) {
+                assertFalse(maskedJson.contains(secret), "quoted JSON key/value leaked $secret: $maskedJson")
+            }
+            assertTrue(maskedJson.contains("\"token\":***"), maskedJson)
+            assertTrue(maskedJson.contains("\"nextField\":") || maskedJson.contains("nextField=KEEP_JSON"), maskedJson)
+            assertTrue(maskedJson.contains("nextField=KEEP_JSON"), "field after JSON must survive: $maskedJson")
+
+            val maskedPlain = render(plain)
+            for (secret in secrets.drop(6)) {
+                assertFalse(maskedPlain.contains(secret), "plain key/value leaked $secret: $maskedPlain")
+            }
+            assertTrue(maskedPlain.contains("nextField=KEEP_PLAIN"), maskedPlain)
+
+            val throwable = render(
+                "actor=LoggingActor scope=actor event=unhandled_error msgType=AddRoom errorClass=IllegalStateException",
+                IllegalStateException(json)
+            )
+            for (secret in secrets.take(6)) {
+                assertFalse(throwable.contains(secret), "JSON secrets leaked in throwable with mask on: $throwable")
+            }
+            assertTrue(throwable.contains("java.lang.IllegalStateException"), throwable)
+            assertTrue(throwable.contains("MaskingProductionPatternTest"), throwable)
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `mask on redacts quoted Authorization and hyphenated auth headers while preserving next fields`() {
+        val previous = SensitiveStringRegistry.enabled
+        val message = "Authorization=\"Bearer SECRET_QUOTED_AUTH\" nextField=A_SAFE " +
+            "Proxy-Authorization=\"Basic SECRET_PROXY_AUTH\" nextField=B_SAFE " +
+            "X-Api-Key: \"SECRET_XAPI\" nextField=C_SAFE X-Auth-Token=SECRET_XAUTH nextField=D_SAFE " +
+            "x-csrf-token: SECRET_XCSRF nextField=E_SAFE X-Session-Token=\"SECRET_XSESSION\" nextField=F_SAFE " +
+            "X-Access-Token: SECRET_XACCESS nextField=G_SAFE " +
+            "Cookie: \"sid=SECRET_QCOOKIE; other=SECRET_QCOOKIE2\" nextField=H_SAFE"
+        val secrets = listOf(
+            "SECRET_QUOTED_AUTH", "SECRET_PROXY_AUTH", "SECRET_XAPI", "SECRET_XAUTH",
+            "SECRET_XCSRF", "SECRET_XSESSION", "SECRET_XACCESS", "SECRET_QCOOKIE", "SECRET_QCOOKIE2"
+        )
+        val nextFields = listOf("nextField=A_SAFE", "nextField=B_SAFE", "nextField=C_SAFE", "nextField=D_SAFE",
+            "nextField=E_SAFE", "nextField=F_SAFE", "nextField=G_SAFE", "nextField=H_SAFE")
+        try {
+            SensitiveStringRegistry.enabled = true
+            val rendered = render(message)
+            for (secret in secrets) assertFalse(rendered.contains(secret), "header secret $secret leaked: $rendered")
+            for (field in nextFields) assertTrue(rendered.contains(field), "next field $field was consumed: $rendered")
+        } finally {
+            SensitiveStringRegistry.enabled = previous
+        }
+    }
+
+    @Test
+    fun `mask on fail-closed masks raw Cookie values without an equals pair while keeping nextField`() {
+        val previous = SensitiveStringRegistry.enabled
+        try {
+            SensitiveStringRegistry.enabled = true
+            val withNext = render("request failed Cookie: rawsecretvalue nextField=KEEP_RAW")
+            assertFalse(withNext.contains("rawsecretvalue"), "raw cookie value leaked: $withNext")
+            assertTrue(withNext.contains("Cookie: ***"), withNext)
+            assertTrue(withNext.contains("nextField=KEEP_RAW"), "field after raw Cookie must survive: $withNext")
+
+            val toEnd = render("request failed Cookie: another-raw-token-without-equals")
+            assertFalse(toEnd.contains("another-raw-token-without-equals"), "raw cookie at line end leaked: $toEnd")
+            assertTrue(toEnd.contains("Cookie: ***"), toEnd)
+
+            val delimiter = render("Cookie: raw-delimited-secret | nextField=KEEP_PIPE")
+            assertFalse(delimiter.contains("raw-delimited-secret"), delimiter)
+            assertTrue(delimiter.contains("nextField=KEEP_PIPE"), delimiter)
         } finally {
             SensitiveStringRegistry.enabled = previous
         }

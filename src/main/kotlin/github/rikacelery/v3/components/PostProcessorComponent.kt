@@ -5,6 +5,7 @@ import github.rikacelery.v3.events.FileProcessed
 import github.rikacelery.v3.events.FileReady
 import github.rikacelery.v3.postprocessors.Processor
 import github.rikacelery.v3.postprocessors.ProcessorCtx
+import github.rikacelery.v3.utils.LogSafe
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -36,6 +37,7 @@ class PostProcessorComponent(
 
     @Volatile
     private var processors: List<Processor> = emptyList()
+    val processorCount: Int get() = processors.size
     private var pumpJob: Job? = null
 
     private class RoomQueue {
@@ -62,14 +64,26 @@ class PostProcessorComponent(
                                         for (event in q.channel) {
                                             val trackJob = workersScope.launch {
                                                 semaphore.withPermit {
+                                                    val startedNs = System.nanoTime()
+                                                    val processorNames = processors.joinToString(",") { it::class.simpleName ?: "?" }.ifEmpty { "-" }
                                                     try {
-                                                        logger.info("processing {}", event.file)
+                                                        logger.info(
+                                                            "roomId={} platform=- scope=postprocessor event=file_start file={} processors={}",
+                                                            event.roomId, LogSafe.reason(event.file.name), processorNames
+                                                        )
                                                         processFile(event)
-                                                        logger.info("process ok {}", event.file)
+                                                        logger.info(
+                                                            "roomId={} platform=- scope=postprocessor event=file_done file={} processors={} durationMs={}",
+                                                            event.roomId, LogSafe.reason(event.file.name), processorNames,
+                                                            (System.nanoTime() - startedNs) / 1_000_000
+                                                        )
                                                     } catch (ex: CancellationException) {
                                                         throw ex
                                                     } catch (ex: Exception) {
-                                                        logger.error("processFile failed: {}", ex.message, ex)
+                                                        logger.warn(
+                                                            "roomId={} platform=- scope=postprocessor event=file_failed file={} errorClass={} fileKept=true",
+                                                            event.roomId, LogSafe.reason(event.file.name), LogSafe.errorClass(ex)
+                                                        )
                                                     }
                                                 }
                                             }
@@ -89,7 +103,7 @@ class PostProcessorComponent(
                             val sent = rp.channel.trySend(file)
                             if (sent.isFailure) {
                                 rp.inFlight--
-                                logger.error("roomId={} postprocessor queue closed, dropping FileReady: {}", file.roomId, file.file)
+                                logger.error("roomId={} platform=- scope=postprocessor event=queue_closed dropped=true file={}", file.roomId, LogSafe.reason(file.file.name))
                             }
                             true
                         }
@@ -129,16 +143,25 @@ class PostProcessorComponent(
         for (processor in processors) {
             val processorName = processor::class.simpleName ?: "?"
             files = files.flatMap { f ->
+                val processorStarted = System.nanoTime()
                 try {
-                    logger.info("[{}] running {}", processorName, f.name)
+                    logger.debug("roomId={} platform=- scope=postprocessor event=processor_start processor={} file={}", event.roomId, processorName, LogSafe.reason(f.name))
                     val ctx = ProcessorCtx(
                         roomId = event.roomId, roomName = event.roomName,
                         startTime = event.startTime, endTime = event.endTime,
                         durationMs = event.durationMs, quality = event.quality
                     )
-                    processor.process(f, ctx)
+                    val outputs = processor.process(f, ctx)
+                    logger.debug(
+                        "roomId={} platform=- scope=postprocessor event=processor_done processor={} outputs={} durationMs={}",
+                        event.roomId, processorName, outputs.size, (System.nanoTime() - processorStarted) / 1_000_000
+                    )
+                    outputs
                 } catch (e: Exception) {
-                    logger.error("[{}] error: {}", processorName, e.message)
+                    logger.warn(
+                        "roomId={} platform=- scope=postprocessor event=processor_failed processor={} errorClass={} fileKept=true durationMs={}",
+                        event.roomId, processorName, LogSafe.errorClass(e), (System.nanoTime() - processorStarted) / 1_000_000
+                    )
                     listOf(f)
                 }
             }

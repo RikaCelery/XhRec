@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.reflect.KClass
@@ -22,6 +23,7 @@ abstract class Actor<T : Any>(
     private val mailbox = Channel<T>(capacity = mailboxCapacity)
 
     protected val logger = LoggerFactory.getLogger(name)
+    private val slowLoggedAt = ConcurrentHashMap<String, Long>()
     internal val scope =
         parentScope + SupervisorJob() + CoroutineName(name) + CoroutineExceptionHandler { context, throwable ->
             logger.error("Unhandled exception {}",context[CoroutineName.Key], throwable)
@@ -97,10 +99,15 @@ abstract class Actor<T : Any>(
                     val duration = (System.nanoTime() - start) / 1_000_000
                     if (duration > slowHandlerThresholdMs) {
                         stat.slow.incrementAndGet()
-                        logger.warn(
-                            "slow handler: actor={}, msg={}, took={}ms",
-                            name, msg::class.simpleName, duration
-                        )
+                        val msgType = msg::class.simpleName ?: "unknown"
+                        val now = System.currentTimeMillis()
+                        val last = slowLoggedAt[msgType]
+                        if (last == null || now - last >= 60_000) {
+                            slowLoggedAt[msgType] = now
+                            logger.warn("actor={} scope=actor event=slow_handler msgType={} durationMs={} slowCount={}", name, msgType, duration, stat.slow.get())
+                        } else {
+                            logger.debug("actor={} scope=actor event=slow_handler msgType={} durationMs={} slowCount={} throttled=true", name, msgType, duration, stat.slow.get())
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -165,7 +172,7 @@ abstract class Actor<T : Any>(
     open suspend fun onStart(scope: CoroutineScope) {}
 
     open suspend fun onError(e: Exception, msg: T) {
-        logger.error("$name unhandled error on $msg: ${e.message}", e)
+        logger.error("actor={} scope=actor event=unhandled_error msgType={} errorClass={}", name, msg::class.simpleName ?: "unknown", e.javaClass.simpleName, e)
     }
 
     open suspend fun wrapEvent(event: Any): T? = null

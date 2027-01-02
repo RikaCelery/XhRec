@@ -10,7 +10,7 @@ class FixStampProcessor(private val destinationFolder: File) : Processor() {
         withContext(Dispatchers.IO) { destinationFolder.mkdirs() }
         val output = File(destinationFolder, input.name.replace(".mp4", ".fixed.mp4"))
         runProcessStreaming(
-            { line -> logger.info("[ffmpeg] {}", line) },
+            { _ -> /* raw ffmpeg output may contain paths/credentials; never log per-line */ },
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "error",

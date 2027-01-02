@@ -14,7 +14,7 @@ class SliceProcessor(
         val base = File(destinationFolder, input.nameWithoutExtension)
         withContext(Dispatchers.IO) { base.mkdirs() }
         runProcessStreaming(
-            { line -> logger.info("[ffmpeg] {}", line) },
+            { _ -> /* raw ffmpeg output may contain paths/credentials; never log per-line */ },
             "ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", input.absolutePath, "-c", "copy",
             "-f", "segment", "-segment_time", sliceDuration.seconds.toString(),
             "-reset_timestamps", "1",
