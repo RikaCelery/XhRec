@@ -46,12 +46,9 @@ class ChaturbateAdapter(
 
     override val channels: ChannelResolver = ChannelResolver { input ->
         val slug = normalizeSlug(input)
-        if (config.bulkUpdate) {
-            val online = apiClient.fetchOnlineRoomsSnapshot()?.get(slug)
-            if (online != null) {
-                return@ChannelResolver ChannelRef(ChannelKey(id, slug), online.username.ifBlank { slug })
-            }
-        }
+        // Resolve from the room context directly. The bulk onlinerooms endpoint is just a poll
+        // cache and can be Cloudflare/rate-limit blocked independently of chatvideocontext; using
+        // it here used to make "add room" fail before the authoritative context fallback ran.
         val ctx = apiClient.fetchRoomContext(slug)
         val displayName = ctx.broadcasterUsername ?: slug
         ChannelRef(ChannelKey(id, slug), displayName)
