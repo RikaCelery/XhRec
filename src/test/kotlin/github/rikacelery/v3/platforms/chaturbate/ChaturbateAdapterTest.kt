@@ -531,6 +531,8 @@ class ChaturbateAdapterTest {
     fun `end to end RecorderRuntime records CMAF mp4 resumes across break handles 403 and switches quality`() = runBlocking {
         val mediaPoll = AtomicInteger(0)
         val masterCalls = AtomicInteger(0)
+        val gateProbe = java.util.concurrent.atomic.AtomicBoolean(false)
+        val probeGate = kotlinx.coroutines.CompletableDeferred<Unit>()
         val events = Collections.synchronizedList(mutableListOf<Any>())
         val readyCh = Channel<FileReady>(Channel.UNLIMITED)
         val exitCh = Channel<SessionExit>(Channel.UNLIMITED)
@@ -542,6 +544,7 @@ class ChaturbateAdapterTest {
                     jsonResponse("""{"room_status":"public","url":"https://edge.example/live/master.m3u8","cmaf_edge":true}""")
                 path.endsWith("/live/master.m3u8") -> {
                     masterCalls.incrementAndGet()
+                    if (gateProbe.get()) probeGate.await()
                     respond(
                         """
                         #EXTM3U
@@ -626,16 +629,32 @@ class ChaturbateAdapterTest {
             assertEquals("I720S10", f1.file.readText())
             assertEquals("10", e1.checkpoint?.position?.value)
 
+            // Wait for the refreshed session to be recording, then change target quality
+            // while it is still active. The probe fetch is held until that session ends,
+            // deterministically covering probe Ready arriving after Finished.
+            withTimeout(10.seconds) {
+                while (synchronized(events) { events.count { it is RecordingStarted } } < 2) delay(10.milliseconds)
+            }
+            gateProbe.set(true)
+            val mastersBeforeProbe = masterCalls.get()
+            runtime.requests.request<OkResponse>(SetRoomQuality(room.roomId, "360p"))
+            withTimeout(10.seconds) {
+                while (masterCalls.get() <= mastersBeforeProbe) delay(10.milliseconds)
+            }
+
             val f2 = withTimeout(15.seconds) { readyCh.receive() }
             assertEquals("720p", f2.quality)
             assertEquals("I720S12", f2.file.readText())
             assertTrue(synchronized(events) { events.any { it is SegmentGapDetected } })
 
-            runtime.requests.request<OkResponse>(SetRoomQuality(room.roomId, "360p"))
+            withTimeout(15.seconds) { exitCh.receive() }
+            // Give the scheduler's actor a turn to process Finished before the probe reply.
+            delay(150.milliseconds)
+            probeGate.complete(Unit)
             val f3 = withTimeout(15.seconds) { readyCh.receive() }
             assertEquals("360p", f3.quality)
             assertEquals("I360S5", f3.file.readText())
-            assertEquals(3, masterCalls.get())
+            assertEquals(4, masterCalls.get())
             runtime.stop()
         } finally {
             scope.cancel()

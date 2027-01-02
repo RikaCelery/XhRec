@@ -63,6 +63,7 @@ class SchedulerComponent(
         var consecutiveRefreshes = 0
         var observation: BroadcastObservation? = null
         var preparing: Job? = null
+        var qualityProbe: Job? = null
         var running: SessionKey? = null
         var control: SessionComponent.Control? = null
         var checkpoint: WriteCheckpoint? = null
@@ -267,7 +268,7 @@ class SchedulerComponent(
                 tell(Failed(room.id, attempt, e.message ?: e.javaClass.simpleName, reconfigure = true))
             }
         }
-        entry.preparing = job
+        entry.qualityProbe = job
     }
 
     private fun sameResolvedStream(entry: Entry, candidate: MediaSource): Boolean {
@@ -351,6 +352,7 @@ class SchedulerComponent(
                     entry.attempt = ++nextAttempt
                     entry.retry?.cancel()
                     entry.preparing?.cancel()
+                    entry.qualityProbe?.cancel()
                     entry.meter?.cancel()
                     if (entry.running == null) forget(entry.room.id)
                     else {
@@ -400,6 +402,8 @@ class SchedulerComponent(
                     entry.retry = null
                     entry.preparing?.cancel()
                     entry.preparing = null
+                    entry.qualityProbe?.cancel()
+                    entry.qualityProbe = null
                     startQualityProbe(entry)
                     return
                 }
@@ -414,6 +418,8 @@ class SchedulerComponent(
                 entry.retry?.cancel()
                 entry.preparing?.cancel()
                 entry.preparing = null
+                entry.qualityProbe?.cancel()
+                entry.qualityProbe = null
                 entry.meter?.cancel()
                 entry.attempt = ++nextAttempt
                 if (entry.running != null) {
@@ -431,12 +437,30 @@ class SchedulerComponent(
             is Ready -> {
                 val entry = entries[msg.id]
                 if (msg.reconfigure) {
-                    if (stopping || entry == null || entry.attempt != msg.attempt || entry.running == null ||
-                        entry.control?.stopped != null || !eligible(entry)) {
+                    if (stopping || entry == null || entry.attempt != msg.attempt || !eligible(entry)) {
                         release(msg.source)
                         return
                     }
-                    entry.preparing = null
+                    entry.qualityProbe = null
+                    // The old session may have ended while the quality probe was resolving.
+                    // In that case Finished has already cleared `running` and scheduled the
+                    // slow retry; apply the new target immediately instead of dropping this
+                    // probe result and making the user wait for the retry interval.
+                    if (entry.running == null) {
+                        release(msg.source)
+                        entry.retry?.cancel()
+                        entry.retry = null
+                        // The old session's checkpoint belongs to the previous rendition;
+                        // resuming it on the new quality fails negotiation.
+                        entry.checkpoint = null
+                        entry.preserveCursor = false
+                        prepare(entry)
+                        return
+                    }
+                    if (entry.control?.stopped != null) {
+                        release(msg.source)
+                        return
+                    }
                     val room = entry.room
                     val foreign = msg.source.timeline?.episode?.channel?.let { it != room.channel.key } == true ||
                         (entry.observation?.episode != null && msg.source.timeline != null &&
@@ -507,6 +531,7 @@ class SchedulerComponent(
                 val entry = entries[msg.id] ?: return
                 if (entry.attempt == msg.attempt) {
                     entry.preparing = null
+                    entry.qualityProbe = null
                     if (msg.reconfigure) {
                         if (entry.running != null && entry.control?.stopped == null) restartForQualityProbe(entry)
                         return
@@ -547,6 +572,8 @@ class SchedulerComponent(
                 entry.retry = null
                 entry.preparing?.cancel()
                 entry.preparing = null
+                // A quality probe started before the session ended must be allowed to
+                // finish; Ready(reconfigure) will immediately prepare with the new target.
                 entry.running = null
                 entry.control = null
                 entry.precision = null
@@ -609,9 +636,10 @@ class SchedulerComponent(
                 registry[entry.room.channel.key.platform]?.revokeRoom(entry.room.channel.key)
                 entry.removed = true
                 entry.attempt = ++nextAttempt
-                entry.retry?.cancel()
-                entry.preparing?.cancel()
-                entry.meter?.cancel()
+                    entry.retry?.cancel()
+                    entry.preparing?.cancel()
+                    entry.qualityProbe?.cancel()
+                    entry.meter?.cancel()
                 if (entry.running == null) forget(msg.id)
                 else {
                     entry.control?.stop(EndReason.UserStop)
