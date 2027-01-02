@@ -25,7 +25,7 @@ dependencies {
     implementation("ch.qos.logback:logback-classic:1.6.3")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.0")
 
-    implementation("io.ktor:ktor-server-core-jvm:3.6.0")
+    implementation("io.ktor:ktor-server-core-jvm:3.6.3")
     implementation("io.ktor:ktor-server-netty-jvm:3.6.0")
     implementation("io.ktor:ktor-server-cors:3.6.0")
     implementation("io.ktor:ktor-server-content-negotiation:3.6.0")
