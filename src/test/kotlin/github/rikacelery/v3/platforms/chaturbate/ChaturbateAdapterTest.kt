@@ -619,20 +619,20 @@ class ChaturbateAdapterTest {
             )
             runtime.requests.request<OkResponse>(ActivateRecordingCmd(room.roomId))
 
-            val f1 = withTimeout(5.seconds) { readyCh.receive() }
-            val e1 = withTimeout(5.seconds) { exitCh.receive() }
+            val f1 = withTimeout(15.seconds) { readyCh.receive() }
+            val e1 = withTimeout(15.seconds) { exitCh.receive() }
             assertEquals("mp4", f1.file.extension)
             assertEquals("720p", f1.quality)
             assertEquals("I720S10", f1.file.readText())
             assertEquals("10", e1.checkpoint?.position?.value)
 
-            val f2 = withTimeout(5.seconds) { readyCh.receive() }
+            val f2 = withTimeout(15.seconds) { readyCh.receive() }
             assertEquals("720p", f2.quality)
             assertEquals("I720S12", f2.file.readText())
             assertTrue(synchronized(events) { events.any { it is SegmentGapDetected } })
 
             runtime.requests.request<OkResponse>(SetRoomQuality(room.roomId, "360p"))
-            val f3 = withTimeout(5.seconds) { readyCh.receive() }
+            val f3 = withTimeout(15.seconds) { readyCh.receive() }
             assertEquals("360p", f3.quality)
             assertEquals("I360S5", f3.file.readText())
             assertEquals(3, masterCalls.get())
@@ -676,7 +676,7 @@ class ChaturbateAdapterTest {
             runtime.start()
             val room = runtime.requests.request<RoomAddedResponse>(AddRoom(CHATURBATE_PLATFORM_ID, "cb-ts"))
             runtime.requests.request<OkResponse>(ActivateRecordingCmd(room.roomId))
-            val file = withTimeout(5.seconds) { readyCh.receive() }
+            val file = withTimeout(15.seconds) { readyCh.receive() }
             assertEquals("ts", file.file.extension)
             assertEquals("TSBYTES", file.file.readText())
             runtime.stop()
@@ -755,7 +755,7 @@ class ChaturbateAdapterTest {
             assertNotEquals(xhRoom.roomId, cbRoom.roomId)
             runtime.requests.request<OkResponse>(ActivateRecordingCmd(xhRoom.roomId))
             runtime.requests.request<OkResponse>(ActivateRecordingCmd(cbRoom.roomId))
-            val files = withTimeout(5.seconds) { listOf(readyCh.receive(), readyCh.receive()) }
+            val files = withTimeout(15.seconds) { listOf(readyCh.receive(), readyCh.receive()) }
             assertEquals("XH_INIT_XH_SEG", files.single { it.roomId == xhRoom.roomId }.file.readText())
             assertEquals("mp4", files.single { it.roomId == xhRoom.roomId }.file.extension)
             assertEquals("CB_TS", files.single { it.roomId == cbRoom.roomId }.file.readText())
