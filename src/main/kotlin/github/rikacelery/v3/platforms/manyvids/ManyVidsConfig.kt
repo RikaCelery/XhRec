@@ -83,7 +83,7 @@ data class ManyVidsConfig(
             return try {
                 fromJson(Json.parseToJsonElement(file.readText()).jsonObject)
             } catch (e: Exception) {
-                logger.warn("Failed to load manyvids config from {}: {}", path, e.javaClass.simpleName)
+                logger.warn("Failed to load manyvids config from {}: {}", path, e.javaClass.simpleName, e)
                 ManyVidsConfig()
             }
         }

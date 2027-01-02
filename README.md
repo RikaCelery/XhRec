@@ -15,7 +15,7 @@ Prometheus metrics. The repository ships two components: **XhRec**, the recorder
 
 ## Quick Start
 
-Requirements: JDK 17 and the Gradle wrapper (`./gradlew`). XhCut's optional container additionally
+Requirements: OpenJDK/Temurin 17 and the Gradle wrapper (`./gradlew`). **Use OpenJDK/Temurin 17 or the official Docker image**; Oracle JRE and other strict JCE runtimes may reject the shaded BouncyCastle provider used for Chaturbate browser impersonation with `SecurityException` (add rooms fails with `JCE cannot authenticate the provider BC`). XhCut's optional container additionally
 needs ffmpeg on the recording host.
 
 ```shell

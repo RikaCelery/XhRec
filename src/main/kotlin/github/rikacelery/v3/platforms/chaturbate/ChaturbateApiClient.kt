@@ -4,6 +4,7 @@ import github.rikacelery.v3.exceptions.ModelNotFoundException
 import github.rikacelery.v3.utils.DefaultHttpClientProvider
 import github.rikacelery.v3.utils.HostFailover
 import github.rikacelery.v3.utils.HttpClientProvider
+import github.rikacelery.v3.utils.LogSafe
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsChannel
@@ -136,7 +137,7 @@ class ChaturbateApiClient(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logger.warn("chaturbate onlinerooms request failed: {}", e.javaClass.simpleName)
+            logger.warn("chaturbate onlinerooms request failed: {}", e.javaClass.simpleName, e)
             return@withLock null
         }
         val status = response.status.value
@@ -218,8 +219,19 @@ class ChaturbateApiClient(
             } catch (e: ChaturbateRateLimitException) {
                 throw e
             } catch (e: Exception) {
-                lastErr = e
-                logger.warn("chaturbate host {} request failed: {}", host, e.javaClass.simpleName)
+                val failure: Throwable = if (e is SecurityException) {
+                    IllegalStateException(
+                        "Chaturbate TLS impersonation failed (${e.message ?: "SecurityException"}). " +
+                            "Run with OpenJDK/Temurin 17 or the official Docker image; Oracle JRE and other strict JCE runtimes " +
+                            "may reject the shaded BouncyCastle provider.",
+                        e,
+                    )
+                } else e
+                lastErr = failure
+                logger.warn(
+                    "chaturbate host {} request failed: errorClass={} reason={}",
+                    host, LogSafe.errorClass(failure), LogSafe.reason(failure), failure
+                )
                 failover.markFailure(host)
             }
         }
@@ -285,7 +297,7 @@ class ChaturbateApiClient(
             } catch (e: ChaturbateRateLimitException) {
                 throw e
             } catch (e: Exception) {
-                logger.warn("chaturbate host {} room uid failed: {}", host, e.javaClass.simpleName)
+                logger.warn("chaturbate host {} room uid failed: {}", host, e.javaClass.simpleName, e)
                 failover.markFailure(host)
             }
         }
@@ -363,7 +375,7 @@ class ChaturbateApiClient(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                logger.warn("chaturbate ably auth failed on {}: {}", host, e.javaClass.simpleName)
+                logger.warn("chaturbate ably auth failed on {}: {}", host, e.javaClass.simpleName, e)
                 failover.markFailure(host)
             }
         }

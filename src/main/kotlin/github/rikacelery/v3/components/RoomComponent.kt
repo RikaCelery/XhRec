@@ -69,7 +69,7 @@ class RoomComponent(
                 LogLevels.currentOrDefault(), SensitiveStringRegistry.enabled, catalog.hosts.keys.sorted().joinToString(",").ifEmpty { "-" }
             )
         } catch (e: Exception) {
-            logger.error("scope=roomConfig event=load_failed errorClass={}", LogSafe.errorClass(e))
+            logger.error("scope=roomConfig event=load_failed errorClass={}", LogSafe.errorClass(e), e)
             initialized.completeExceptionally(e)
             return
         }
@@ -138,7 +138,7 @@ class RoomComponent(
                 if (e is CancellationException && !isActive) return@launch
                 val count = pollFailures.merge(room.id, 1, Int::plus) ?: 1
                 if (count == 1) {
-                    logger.warn("roomId={} platform={} scope=poll event=status_read_failed attempt={} errorClass={}", room.id, room.channel.key.platform.value, count, LogSafe.errorClass(e))
+                    logger.warn("roomId={} platform={} scope=poll event=status_read_failed attempt={} errorClass={}", room.id, room.channel.key.platform.value, count, LogSafe.errorClass(e), e)
                 } else {
                     logger.debug("roomId={} platform={} scope=poll event=status_read_failed attempt={} errorClass={}", room.id, room.channel.key.platform.value, count, LogSafe.errorClass(e))
                 }
@@ -292,7 +292,7 @@ class RoomComponent(
                         failure = LogSafe.reason(e)
                         logger.warn(
                             "platform={} scope=control action=add event=resolve_failed errorClass={} reason={}",
-                            cmd.platform.value, LogSafe.errorClass(e), failure
+                            cmd.platform.value, LogSafe.errorClass(e), failure, e
                         )
                         null
                     }

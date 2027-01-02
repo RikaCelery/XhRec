@@ -132,7 +132,7 @@ class WriterComponent(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        logger.error("roomId={} platform=- scope=writer event=attachment_write_failed extension={} errorClass={}", attachment.roomId, attachment.extension, LogSafe.errorClass(e))
+                        logger.error("roomId={} platform=- scope=writer event=attachment_write_failed extension={} errorClass={}", attachment.roomId, attachment.extension, LogSafe.errorClass(e), e)
                     }
                 }
             }
@@ -324,7 +324,7 @@ class WriterComponent(
                     Files.move(active.file.toPath(), finalFile.toPath())
                     true
                 } catch (e: Exception) {
-                    logger.error("roomId={} platform=- scope=writer event=file_move_failed fileKey={}/{} errorClass={} reason={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", LogSafe.errorClass(e), reason.name)
+                    logger.error("roomId={} platform=- scope=writer event=file_move_failed fileKey={}/{} errorClass={} reason={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", LogSafe.errorClass(e), reason.name, e)
                     false
                 }
                 if (!moved) {
@@ -353,7 +353,7 @@ class WriterComponent(
                         Files.move(source.toPath(), destination.toPath())
                         if (destination.length() == 0L) destination.delete()
                     } catch (e: Exception) {
-                        logger.warn("roomId={} platform=- scope=writer event=attachment_move_failed fileKey={}/{} extension={} errorClass={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", extension, LogSafe.errorClass(e))
+                        logger.warn("roomId={} platform=- scope=writer event=attachment_move_failed fileKey={}/{} extension={} errorClass={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", extension, LogSafe.errorClass(e), e)
                     }
                 }
 

@@ -253,7 +253,7 @@ data class XHamsterLiveConfig(
             return try {
                 fromJson(Json.parseToJsonElement(file.readText()).jsonObject, configPath = absolutePath)
             } catch (e: Exception) {
-                logger.warn("Failed to load xhamsterlive config from {}: {}", path, e.javaClass.simpleName)
+                logger.warn("Failed to load xhamsterlive config from {}: {}", path, e.javaClass.simpleName, e)
                 XHamsterLiveConfig(configPath = absolutePath)
             }
         }

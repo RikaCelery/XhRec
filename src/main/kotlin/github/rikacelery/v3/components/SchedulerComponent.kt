@@ -655,7 +655,7 @@ class SchedulerComponent(
             try {
                 withTimeout(tuning.sessionCutTimeout) { driver.close() }
             } catch (e: Exception) {
-                logger.warn("Driver cleanup failed: {}", e.javaClass.simpleName)
+                logger.warn("Driver cleanup failed: {}", e.javaClass.simpleName, e)
             }
         }
     }

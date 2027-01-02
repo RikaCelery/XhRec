@@ -63,7 +63,7 @@ class DownloaderComponent(
             if (e is DriverError.Expired) {
                 logger.warn(
                     "roomId={} scope=downloader event=expired generation={} index={} errorClass={} action=refresh_source detail={}",
-                    id, session.generation, index, LogSafe.errorClass(e), detail?.take(40) ?: "-"
+                    id, session.generation, index, LogSafe.errorClass(e), detail?.take(40) ?: "-", e
                 )
                 events.publish(DownloadError(id, index, label, e.message.orEmpty()))
                 throw e
@@ -76,7 +76,7 @@ class DownloaderComponent(
                 lastWarnAt[throttleKey] = now
                 logger.warn(
                     "roomId={} scope=downloader event=fetch_failed retriesExhausted=true generation={} index={} errorClass={} detail={} reason={}",
-                    id, session.generation, index, LogSafe.errorClass(e), detail?.take(40) ?: "-", LogSafe.reason(e)
+                    id, session.generation, index, LogSafe.errorClass(e), detail?.take(40) ?: "-", LogSafe.reason(e), e
                 )
             } else {
                 logger.debug(
