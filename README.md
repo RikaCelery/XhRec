@@ -1262,7 +1262,18 @@ including throwable messages and HTTP wire/TRACE lines; use only for controlled 
 
 ## Migration from 1.x
 
-There is **no automatic migration**. Keep the old files for reference and recreate the 2.x files:
+There is **no automatic migration**, but the formal Release includes the `migrate-v1-to-v2.py` helper (repo path `tools/migrate-v1-to-v2.py`). It reads the old directory's `list.conf`, `users.txt` and `xhrec.json`, and writes NEW files (`xhamsterlive.json`, `migration-plan.json`, `v2.env`, `MIGRATION-README.txt`) into a fresh output directory. It never edits the old files or overwrites `rooms.json`. Review the output and account/secret permissions, then use `--apply` to create rooms through the running 2.x API (the server resolves platform channel IDs):
+
+```bash
+# 1) offline conversion into a new private directory (mode 0600)
+python3 migrate-v1-to-v2.py --v1-dir /old/xhrec-config --out /tmp/xhrec-v2-migration
+# 2) after starting 2.x with the generated xhamsterlive.json / v2.env, apply rooms + log level/mask
+python3 migrate-v1-to-v2.py --v1-dir /old/xhrec-config --out /tmp/xhrec-v2-migration --force \
+  --apply --insecure --server https://localhost:8090
+# add --token "$XHREC_API_TOKEN" if the 2.x API requires authentication
+```
+
+The script refuses to overwrite existing output without `--force`; paid switches, account cookies, caps and spend history are not silently activated. Review every warning and verify after applying. You can also follow the table below to rebuild the 2.x files by hand:
 
 | 1.x | 2.x replacement |
 |---|---|
