@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>XhCut · 快速删除</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script type="importmap">
+        { "imports": { "vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js" } }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+    <style>
+        :root { color-scheme: dark; }
+        html, body { height: 100%; margin: 0; }
+        body { background: #0b0d10; color: #e5e7eb; font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+        .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+        .scroll::-webkit-scrollbar { width: 9px; height: 9px; }
+        .scroll::-webkit-scrollbar-track { background: #14171c; }
+        .scroll::-webkit-scrollbar-thumb { background: #333a45; border-radius: 4px; }
+        .scroll::-webkit-scrollbar-thumb:hover { background: #454e5c; }
+        .row-active { background: #1d2a3a !important; }
+        /* The recording list's keyboard cursor. A left edge rather than a background so it
+           stays visible on a row that is also ticked or currently open. */
+        .cursor-row { box-shadow: inset 2px 0 0 #0ea5e9; }
+        /* The list is focusable for keyboard navigation; show that it has focus. */
+        [data-panel="library"]:focus-visible { box-shadow: inset 0 0 0 1px #0ea5e9; }
+        .tbtn { padding: 2px 7px; border-radius: 4px; border: 1px solid #374151; color: #cbd5e1; }
+        .tbtn:hover { background: #1f2937; }
+        .tcbox { width: 7.4rem; background: #0f1216; border: 1px solid #374151; border-radius: 4px;
+                 padding: 2px 5px; text-align: center; color: #e5e7eb;
+                 font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+
+        /* ---------------------------------------------------------------- timeline
+           Percent-positioned boxes inside a container whose width is `zoom * 100%`,
+           so the ruler, clips, every lane and the playhead share one coordinate
+           system and stay aligned at any zoom. */
+        .lane { position: relative; height: 22px; background: #101317; border-bottom: 1px solid #171b21; }
+        .lane-label { position: absolute; left: 0; top: 0; z-index: 24; font-size: 10px; color: #6b7280;
+                      background: rgba(11,13,16,.72); padding: 1px 4px; pointer-events: none; }
+        .mark { position: absolute; top: 0; bottom: 0; }
+
+        /* Clips: an NLE look — body, number badge, label, and trim handles. */
+        .clip { position: absolute; top: 3px; bottom: 3px; border-radius: 3px; overflow: hidden;
+                border: 1px solid rgba(0,0,0,.55); cursor: grab; user-select: none; }
+        .clip.selected { background: linear-gradient(180deg, #5c8a3c, #40632a); }
+        .clip.unselected { background: linear-gradient(180deg, #4a4a52, #35353c); }
+        .clip.active { background: linear-gradient(180deg, #a9714a, #7d4f31); box-shadow: 0 0 0 2px #f59e0b inset; }
+        .clip.marker { min-width: 3px; background: linear-gradient(180deg, #a855f7, #7e22ce); }
+        .clip .handle { position: absolute; top: 0; bottom: 0; width: 7px; cursor: ew-resize; z-index: 3; }
+        .clip .handle:hover { background: rgba(255,255,255,.4); }
+        .clip .h-l { left: 0; } .clip .h-r { right: 0; }
+        .clip .badge { position: absolute; left: 3px; top: 1px; font-size: 9px; line-height: 1.3;
+                       background: rgba(0,0,0,.55); color: #fff; padding: 0 3px; border-radius: 2px; z-index: 2; }
+        .clip .label { position: absolute; left: 4px; bottom: 2px; right: 4px; font-size: 10px; color: #f3f4f6;
+                       white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 2px #000; z-index: 2; }
+
+        .kf { position: absolute; bottom: 0; width: 1px; height: 7px; background: #94a3b8; opacity: .85; }
+        /* Already-cached frame timestamps, After Effects style. */
+        .kf.cached { height: 4px; background: #22c55e; width: 3px; border-radius: 1px; opacity: .95; }
+        /* Browser buffered range — the client-side cache bar. */
+        .buffered { position: absolute; bottom: 5px; height: 3px; background: #0ea5e9; opacity: .9; }
+        .tick { position: absolute; top: 0; bottom: 0; width: 1px; background: #262c34; }
+        .tick.minor { top: 65%; }
+
+        /* Playhead: one line spanning every lane, with a grabbable head. */
+        .playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: #ef4444; z-index: 30; pointer-events: none; }
+        .playhead-head { position: absolute; top: 0; left: -6px; width: 13px; height: 12px; background: #ef4444;
+                         clip-path: polygon(0 0, 100% 0, 50% 100%); pointer-events: auto; cursor: ew-resize; }
+        .scrub-zone { cursor: ew-resize; }
+        .splitter { flex-shrink: 0; background: #19212b; touch-action: none; z-index: 40; }
+        .splitter:hover, .splitter:active { background: #0284c7; }
+        .splitter.vertical { width: 6px; cursor: col-resize; }
+        .splitter.horizontal { height: 6px; cursor: row-resize; }
+        .lane-resize { position: absolute; bottom: 0; left: 0; right: 0; height: 5px; cursor: row-resize;
+                       z-index: 35; touch-action: none; border-bottom: 1px solid #334155; }
+        .lane-resize:hover { background: #0284c7; }
+        /* A frame fills its cell in both directions, whatever height the lane is dragged
+           to: `cover` scales it until neither axis can show the cell's background, and the
+           default centre crop decides what is dropped. No per-cell arithmetic is involved
+           — the image simply *is* the cell's box — and the other half of the contract is
+           `thumbFrameWidth`, which keeps the source wide enough that `cover` never has to
+           upscale. */
+        .thumbnail { position: absolute; top: 0; bottom: 5px; border-right: 1px solid #334155; overflow: hidden; background: #17202b; }
+        .thumbnail img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+        .thumbnail span { position: absolute; bottom: 0; left: 0; padding: 0 3px; background: #000a; font-size: 10px; z-index: 1; }
+        /* Hover preview: a big frame pinned to the top of the visible timeline. */
+        .hover-popup { position: fixed; z-index: 60; pointer-events: none; background: #000;
+                       border: 1px solid #475569; border-radius: 4px; overflow: hidden; box-shadow: 0 12px 28px rgba(0,0,0,.6); }
+        .hover-popup img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+        .hover-popup .hover-tc { position: absolute; left: 0; bottom: 0; padding: 1px 6px; background: #000c;
+                                 font-size: 12px; color: #e5e7eb; }
+        /* The instant the cursor is over, as a tick on the ruler. Deliberately short: it
+           marks a position, and a line spanning the panel would cut through the popup. */
+        .hover-cursor { position: absolute; top: 0; height: 34px; width: 2px; background: #fbbf24; z-index: 47; pointer-events: none; }
+    </style>
+</head>
+
+<body>
+    <div id="app" class="h-screen flex flex-col"></div>
+
+    <script type="module" src="/ui/quick-main.js"></script>
+</body>
+
+</html>

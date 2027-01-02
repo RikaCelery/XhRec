@@ -2903,6 +2903,10 @@
                 <div v-if="health" class="text-xs mono" :class="health.scanning ? 'text-amber-400' : 'text-emerald-500'">
                     {{ health.scanning ? '扫描中…' : 'idle' }}
                 </div>
+                <a href="/quick" title="所有录像的缩略图轨道总览与快速批量删除"
+                   class="text-xs px-3 py-1 rounded border border-rose-800 text-rose-300 hover:bg-rose-950/60">
+                    快速删除
+                </a>
                 <button @click="rescan" :disabled="scanning"
                         class="text-xs px-3 py-1 rounded border border-gray-700 hover:bg-gray-800 disabled:opacity-50">
                     {{ scanning ? '扫描中…' : '重新扫描' }}

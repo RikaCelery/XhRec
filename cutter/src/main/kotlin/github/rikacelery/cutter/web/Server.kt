@@ -74,6 +74,11 @@ class CutServer(
             ?: "<h1>cutter.html missing from resources</h1>"
     }
 
+    private val quickHtml: String by lazy {
+        javaClass.getResource("/quick.html")?.readText()
+            ?: "<h1>quick.html missing from resources</h1>"
+    }
+
     private val ffmpegVersion: String? by lazy { Proc.probeTool(config.ffmpeg) }
     private val ffprobeVersion: String? by lazy { Proc.probeTool(config.ffprobe) }
 
@@ -97,7 +102,32 @@ class CutServer(
         }
 
         routing {
-            get("/") { call.respondText(uiHtml, ContentType.Text.Html) }
+            get("/") {
+                // The old quick-delete view was addressed as `/?page=quick`; keep that
+                // bookmark working while also offering the friendlier `/quick` URL.
+                val html = if (call.request.queryParameters["page"] == "quick") quickHtml else uiHtml
+                call.respondText(html, ContentType.Text.Html)
+            }
+            get("/quick") { call.respondText(quickHtml, ContentType.Text.Html) }
+            get("/ui/{path...}") {
+                val parts = call.parameters.getAll("path").orEmpty()
+                if (parts.isEmpty() || parts.any { it.isBlank() || it == ".." || '/' in it || '\\' in it }) {
+                    call.respond(HttpStatusCode.NotFound)
+                    return@get
+                }
+                val path = parts.joinToString("/")
+                val body = javaClass.getResourceAsStream("/web/ui/$path")?.use { it.readBytes().decodeToString() }
+                if (body == null) {
+                    call.respond(HttpStatusCode.NotFound)
+                    return@get
+                }
+                val contentType = if (path.endsWith(".js")) {
+                    ContentType.parse("application/javascript; charset=utf-8")
+                } else {
+                    ContentType.Text.Plain
+                }
+                call.respondText(body, contentType)
+            }
 
             get("/api/health") {
                 call.respond(
