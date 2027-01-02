@@ -68,6 +68,19 @@ const base = process.env.XHCUT_TEST_URL || 'http://localhost:18092';
         await key('k');
         console.log('PASS captured Space and JKL shortcuts on focused buttons');
 
+        // Checkboxes are also native Space-activated controls; global play/pause must win
+        // without changing the checkbox value.
+        const checkbox = page.locator('input[type="checkbox"]').first();
+        await checkbox.focus();
+        const checkboxBefore = await checkbox.isChecked();
+        await key('Space');
+        await page.waitForFunction(() => !document.querySelector('video').paused);
+        assert.equal(await checkbox.isChecked(), checkboxBefore);
+        await key('Space');
+        await page.waitForFunction(() => document.querySelector('video').paused);
+        assert.equal(await checkbox.isChecked(), checkboxBefore);
+        console.log('PASS captured Space on focused checkbox');
+
         await go(12); await key('i');
         await go(18); await page.getByTitle('新增片段', { exact: true }).click();
         assert.equal((await state()).segments.length, 1); close((await bounds())[0][0], 18);
@@ -80,6 +93,18 @@ const base = process.env.XHCUT_TEST_URL || 'http://localhost:18092';
         await go(80); await key('o');
         assert.deepEqual((await bounds()).map(b => b.map(Math.round)), [[20, 30], [60, 80]]);
         console.log('PASS moving a single pending marker and I/O editing');
+
+        // Pressing I beyond the end of the selected segment starts a new segment there,
+        // rather than failing while trying to move the old segment's start past its end.
+        await go(90); await key('i');
+        const afterEnd = await state();
+        assert.equal(afterEnd.segments.length, 3);
+        close(afterEnd.segments[2].start, 90);
+        assert.equal(afterEnd.segments[2].end, null);
+        assert.equal(afterEnd.active, 2);
+        await page.getByRole('button', { name: '撤销', exact: true }).click();
+        assert.equal((await state()).segments.length, 2);
+        console.log('PASS I after selected segment starts a new segment');
 
         // Numeric fields reject both reversed bounds and overlaps without clobbering.
         const end = page.getByLabel('片段结束时间').nth(0);
