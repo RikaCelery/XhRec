@@ -14,7 +14,7 @@ class RequestBusTest {
     private fun EventBus.installEchoResponder(scope: CoroutineScope) {
         subscribe(scope, CommandEnvelope::class) { env ->
             val response = when (env.command) {
-                is GetDecryptKey -> ConfigResponse("decrypted-${env.command.keyName}")
+                is GetRoomName -> ConfigResponse("room-${env.command.roomId}")
                 is GetMaskStatus -> ConfigResponse(true)
                 else -> ErrorResponse("unknown: ${env.command::class.simpleName}")
             }
@@ -28,8 +28,8 @@ class RequestBusTest {
         bus.installEchoResponder(backgroundScope)
         val rb = RequestBus(bus, backgroundScope)
 
-        val result = rb.request<ConfigResponse>(GetDecryptKey("test-key"))
-        assertEquals("decrypted-test-key", result.value)
+        val result = rb.request<ConfigResponse>(GetRoomName(42))
+        assertEquals("room-42", result.value)
     }
 
     @Test
@@ -38,7 +38,7 @@ class RequestBusTest {
         val rb = RequestBus(bus, backgroundScope, defaultTimeoutMs = 1)
 
         assertFailsWith<RequestTimeoutException> {
-            rb.request<OkResponse>(GetDecryptKey("ghost"))
+            rb.request<OkResponse>(GetRoomName(99))
         }
     }
 
@@ -49,7 +49,7 @@ class RequestBusTest {
         val rb = RequestBus(bus, backgroundScope)
 
         assertFailsWith<RequestErrorException> {
-            rb.request<OkResponse>(GetValidPaymentAccount(100))
+            rb.request<OkResponse>(GetRoomConfig(100))
         }
     }
 
@@ -61,13 +61,13 @@ class RequestBusTest {
 
         val results = (1..100).map { i ->
             async {
-                rb.request<ConfigResponse>(GetDecryptKey("key-$i"))
+                rb.request<ConfigResponse>(GetRoomName(i.toLong()))
             }
         }.awaitAll()
 
         assertEquals(100, results.size)
         results.forEachIndexed { i, r ->
-            assertEquals("decrypted-key-${i + 1}", r.value)
+            assertEquals("room-${i + 1}", r.value)
         }
     }
 

@@ -82,7 +82,7 @@ class EventBus {
                     .sortedByDescending { it.value }
                     .take(5)
                     .joinToString(", ") { "${it.key}=${it.value}" }
-                logger.warn(
+                logger.debug(
                     "EventBus backlog: {} events over {}s. top types: [{}]",
                     backlogTotal, (now - backlogStartTime) / 1000, topTypes
                 )

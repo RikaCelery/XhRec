@@ -39,14 +39,9 @@ class MoveProcessor(
         // file copies/deletes are blocking IO (possibly multi-GB) — keep them off the actor thread
         withContext(Dispatchers.IO) {
             dest.parentFile.mkdirs()
-            val eventFile = input.parentFile.resolve(input.name + ".event")
-            if (eventFile.exists()) {
-                val destEvent = dest.parentFile.resolve(dest.name + ".event")
-                eventFile.copyTo(destEvent, overwrite = true)
-                eventFile.delete()
-            }
             if (input.absolutePath != dest.absolutePath) {
                 input.copyTo(dest, overwrite = true)
+                moveAttachmentFiles(input, dest)
                 input.delete()
             }
         }

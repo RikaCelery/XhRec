@@ -10,23 +10,17 @@ class FixStampProcessor(private val destinationFolder: File) : Processor() {
         withContext(Dispatchers.IO) { destinationFolder.mkdirs() }
         val output = File(destinationFolder, input.name.replace(".mp4", ".fixed.mp4"))
         runProcessStreaming(
-            { line -> logger.info("[ffmpeg] {}", line) },
+            { _ -> /* raw ffmpeg output may contain paths/credentials; never log per-line */ },
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "error",
+            "-y",
             "-i", input.absolutePath, "-c", "copy",
             output.absolutePath
         )
         withContext(Dispatchers.IO) { input.delete() }
 
-        val eventFile = input.parentFile.resolve(input.name + ".event")
-        if (eventFile.exists()) {
-            val destEvent = File(destinationFolder, output.name + ".event")
-            withContext(Dispatchers.IO) {
-                eventFile.copyTo(destEvent, overwrite = true)
-                eventFile.delete()
-            }
-        }
+        withContext(Dispatchers.IO) { moveAttachmentFiles(input, output) }
         return listOf(output)
     }
 }

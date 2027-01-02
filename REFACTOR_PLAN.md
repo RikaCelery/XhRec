@@ -1,5 +1,7 @@
 # Refactor Plan: 事件总线非阻塞化
 
+> **历史文档（1.x 时期）**：本文记录当时的内部重构计划，其中的类名、配置文件和实现细节已不代表 XhRec 2.x。当前架构、配置、API 与部署方式请以 [README.md](README.md)（或 [README_zh-CN.md](README_zh-CN.md)）为准。
+
 ## Problem Statement
 
 事件总线被同步 I/O 阻塞导致级联雪崩。具体表现：

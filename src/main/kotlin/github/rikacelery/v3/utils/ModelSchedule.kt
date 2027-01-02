@@ -1,6 +1,7 @@
 package github.rikacelery.v3.utils
 
 import github.rikacelery.v3.ml.PredictionEngine
+import github.rikacelery.v3.ml.PredictionSampleStore
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -77,7 +78,8 @@ object ModelSchedule {
         val dayType = DayType.of(zdt.dayOfWeek)
 
         val stat = rooms.computeIfAbsent(roomId) { RoomStats() }
-        synchronized(stat) {
+        val previous = synchronized(stat) {
+            val history = if (PredictionSampleStore.configured) history(roomId) else null
             stat.hourCounts[hour]++
             stat.totalCount++
             stat.lastStartTime = startTime
@@ -91,8 +93,11 @@ object ModelSchedule {
             stat.recentTimes[stat.recentIdx % 100] = startTime
             stat.recentIdx++
             stat.recentCount = minOf(stat.recentCount + 1, 100)
+            history
         }
-        try { PredictionEngine.onRoomWentLive(roomId, startTime) } catch (_: Exception) { }
+        if (previous != null) {
+            try { PredictionEngine.onRoomWentLive(roomId, startTime, previous) } catch (_: Exception) { }
+        }
     }
 
     /**
@@ -128,6 +133,25 @@ object ModelSchedule {
      * Used by PredictionEngine feature extraction to avoid recursion
      * (snapshot() calls getNextPredictedHour() which consults the ML model).
      */
+    internal data class History(
+        val raw: RawStats?,
+        val all: DoubleArray?,
+        val weekday: DoubleArray?,
+        val weekend: DoubleArray?
+    )
+
+    internal fun history(roomId: Long): History {
+        val stat = rooms[roomId] ?: return History(null, null, null, null)
+        return synchronized(stat) {
+            History(
+                rawStats(roomId),
+                getDistribution(roomId),
+                getDistribution(roomId, DayType.WEEKDAY),
+                getDistribution(roomId, DayType.WEEKEND)
+            )
+        }
+    }
+
     data class RawStats(
         val totalCount: Long,
         val lastStartTime: Long
@@ -173,7 +197,7 @@ object ModelSchedule {
         val currentHour = now.hour
 
         var probability = 0.0
-        for (i in 0 until lookaheadHours) {
+        for (i in 0 until minOf(24, lookaheadHours)) {
             val hour = (currentHour + i) % 24
             probability += dist[hour]
         }

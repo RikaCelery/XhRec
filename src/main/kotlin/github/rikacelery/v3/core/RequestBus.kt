@@ -14,10 +14,10 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 class RequestTimeoutException(cmd: Request, timeoutMs: Long) :
-    RuntimeException("Request $cmd timed out after ${timeoutMs}ms")
+    RuntimeException("Request ${cmd::class.simpleName} timed out after ${timeoutMs}ms")
 
 class RequestErrorException(cmd: Request, message: String) :
-    RuntimeException("Request $cmd failed: $message")
+    RuntimeException("Request ${cmd::class.simpleName} failed: $message")
 
 class RequestBus(
     private val eventBus: EventBus,
@@ -49,9 +49,8 @@ class RequestBus(
         pending[id] = deferred
         val startedAt = System.currentTimeMillis()
 
-        eventBus.publish(CommandEnvelope(id, cmd))
-
         return try {
+            eventBus.publish(CommandEnvelope(id, cmd, deferred))
             val result = withTimeout(timeoutMs) { deferred.await() }
             if (result is ErrorResponse) {
                 monitor(id, cmd, startedAt, "error: ${result.message}")
@@ -60,7 +59,7 @@ class RequestBus(
             monitor(id, cmd, startedAt, result)
             result as T
         } catch (e: TimeoutCancellationException) {
-            logger.error("Request timeout: cmd=$cmd, timeout=${timeoutMs}ms", e)
+            logger.warn("scope=requestBus event=timeout cmdType={} timeoutMs={} requestId={}", cmd::class.simpleName, timeoutMs, id)
             pending.remove(id)?.cancel()
             monitor(id, cmd, startedAt, "TIMEOUT after ${timeoutMs}ms (no component answered)")
             throw RequestTimeoutException(cmd, timeoutMs)

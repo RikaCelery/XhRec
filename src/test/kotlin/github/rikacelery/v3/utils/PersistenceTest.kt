@@ -1,7 +1,10 @@
 package github.rikacelery.v3.utils
 
 import org.junit.jupiter.api.BeforeEach
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.time.ZonedDateTime
 import java.time.ZoneId
 import kotlin.test.*
@@ -15,39 +18,32 @@ class PersistenceTest {
 
     @BeforeEach
     fun setUp() {
-        CdnSelector.reset()
         ModelSchedule.reset()
     }
 
+    @TempDir
+    lateinit var directory: File
+
     @Test
-    fun cdnSelector_export_import_roundtrip() {
-        // Record some data
-        repeat(5) {
-            CdnSelector.record("cdn-a.com", 200, now = now)
-            CdnSelector.record("cdn-b.com", 500, now = now)
-        }
-        CdnSelector.recordFailure("cdn-a.com", now)
+    fun predictionStore_restores_each_pool_and_preserves_inactive_pools() = runTest {
+        val path = File(directory, "xhrec-predictions.json").path
+        val first = CdnSelector("first")
+        val second = CdnSelector("second")
+        val store = PredictionStore(path, this, selectors = listOf(first, second))
+        first.acquire(CdnSelector.Kind.SEGMENT, listOf("shared.host")).success(1_048_576)
+        second.recordFailure("shared.host", CdnSelector.Kind.PLAYLIST)
+        store.stop()
 
-        // Export
-        val json = CdnSelector.exportState()
-        assertTrue(json.isNotBlank(), "Export should not be blank")
-        assertTrue(json.contains("cdn-a.com"), "Export should contain hosts")
+        val restored = CdnSelector("first")
+        PredictionStore(path, this, selectors = listOf(restored)).stop()
+        assertEquals(CdnSelector.Kind.SEGMENT, restored.snapshot().single().kind)
+        assertTrue(restored.snapshot().single().estimatedMs!! > 0)
 
-        // Reset and import
-        CdnSelector.reset()
-        CdnSelector.importState(json)
-
-        // Verify data restored
-        val snapshot = CdnSelector.snapshot(now)
-        val a = snapshot["cdn-a.com"]
-        assertNotNull(a, "cdn-a should be restored")
-        assertEquals(5, a.totalSuccesses, "Success count should be restored")
-        assertEquals(1, a.totalErrors, "Errors should be restored")
-        assertTrue(a.estimatedDurationMs > 0, "Duration should be restored")
-
-        val b = snapshot["cdn-b.com"]
-        assertNotNull(b, "cdn-b should be restored")
-        assertEquals(5, b.totalSuccesses)
+        val reactivated = CdnSelector("second")
+        PredictionStore(path, this, selectors = listOf(reactivated))
+        val host = reactivated.snapshot().single()
+        assertEquals(CdnSelector.Kind.PLAYLIST, host.kind)
+        assertTrue(host.cooling)
     }
 
     @Test
@@ -86,31 +82,5 @@ class PersistenceTest {
         val dist = ModelSchedule.getDistribution(room1)!!
         assertEquals(3.0 / 4.0, dist[10], 0.01, "Hour 10 should have 75%")
         assertEquals(1.0 / 4.0, dist[14], 0.01, "Hour 14 should have 25%")
-    }
-
-    @Test
-    fun cdnSelector_software_restart_roundtrip() {
-        // Simulate process restart: export is persisted because import/export are stateless
-        repeat(10) {
-            CdnSelector.record("cdn-a.com", 150, now = now)
-            CdnSelector.record("cdn-b.com", 400, now = now)
-        }
-
-        val json = CdnSelector.exportState()
-
-        // Simulate fresh start
-        CdnSelector.reset()
-
-        // Reload from "disk"
-        CdnSelector.importState(json)
-        CdnSelector.updateHosts(listOf("cdn-a.com", "cdn-b.com"))
-
-        // Disable exploration for deterministic assertion across 100 picks
-        CdnSelector.exploreProbability = 0.0
-
-        // Verify prediction still works
-        repeat(100) {
-            assertEquals("cdn-a.com", CdnSelector.select(now = now))
-        }
     }
 }

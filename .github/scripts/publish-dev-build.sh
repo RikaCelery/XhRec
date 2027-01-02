@@ -112,9 +112,61 @@ else
   fi
 fi
 
+# GitHub's --clobber deletes an old asset before uploading its replacement. Work
+# one at a time, and on a retry inspect the server first: a failed HTTP response
+# can still mean the asset was successfully uploaded. Do not delete an already
+# correct asset or attempt a replacement when the asset-list request failed.
+asset_matches() {
+  local asset=$1 expected_size=$2 expected_hash=$3 record downloaded
+  record=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
+    --jq ".[] | select(.name == \"$asset\") | [.state, (.size | tostring), (.digest // \"\")] | @tsv") || return 2
+  if [[ "$record" == "uploaded"$'\t'"$expected_size"$'\t'"sha256:$expected_hash" ]]; then
+    return 0
+  fi
+  if [[ "$record" == "uploaded"$'\t'"$expected_size"$'\t' ]]; then
+    # Older assets may not have a digest in the REST response.
+    downloaded=$(gh release download dev-build --pattern "$asset" --output - | sha256sum) || return 2
+    [[ "${downloaded%% *}" == "$expected_hash" ]]
+    return
+  fi
+  return 1
+}
+
+upload_verified_asset() {
+  local asset=$1 size hash attempt status
+  size=$(stat -c %s "$asset")
+  hash=$(sha256sum "$asset")
+  hash=${hash%% *}
+  for attempt in 1 2 3; do
+    if asset_matches "$asset" "$size" "$hash"; then
+      echo "Verified release asset: $asset"
+      return 0
+    else
+      status=$?
+    fi
+    if [[ "$status" == 1 ]]; then
+      if ! gh release upload dev-build "$asset" --clobber; then
+        echo "Upload of $asset returned an error; checking the remote asset before retrying." >&2
+      fi
+      if asset_matches "$asset" "$size" "$hash"; then
+        echo "Verified release asset: $asset"
+        return 0
+      fi
+    fi
+    if [[ "$attempt" != 3 ]]; then
+      sleep "$((attempt * 5))"
+    fi
+  done
+  echo "Could not upload and verify $asset; keeping the existing dev-build tag and notes." >&2
+  return 1
+}
+
 if [[ -n "$release_id" ]]; then
-  # Keep the release URL and ID. Replace only these assets after the build passes.
-  gh release upload dev-build XhRec-all.jar XhCut-all.jar extension.tar SHA256SUMS --clobber
+  # Preserve the release URL/ID. Upload the checksum manifest last and update
+  # tag/notes only after every expected asset has been checked.
+  for asset in XhRec-all.jar XhCut-all.jar extension.tar SHA256SUMS; do
+    upload_verified_asset "$asset"
+  done
 fi
 
 if [[ -n "$tag_ref" ]]; then

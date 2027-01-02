@@ -1,6 +1,6 @@
 package github.rikacelery.v3.utils
 
-import github.rikacelery.v3.data.RoomStatus
+import github.rikacelery.v3.platform.LiveState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -31,18 +31,20 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * Only days that were sampled at all are kept, and days older than [KEEP_DAYS] are dropped.
  */
-object ScheduleHistory {
+class ScheduleHistory {
 
-    const val SLOTS_PER_DAY = 144
-    const val SLOT_MINUTES = 10
-    const val KEEP_DAYS = 90L
+    companion object {
+        const val SLOTS_PER_DAY = 144
+        const val SLOT_MINUTES = 10
+        const val KEEP_DAYS = 90L
 
-    const val UNKNOWN = '.'
-    const val CLOSED = '0'
-    const val CODE_PUBLIC = '1'
-    const val CODE_TICKET = '2'
-    const val CODE_PRIVATE = '3'
-    const val CODE_P2P = '4'
+        const val UNKNOWN = '.'
+        const val CLOSED = '0'
+        const val CODE_PUBLIC = '1'
+        const val CODE_TICKET = '2'
+        const val CODE_PRIVATE = '3'
+        const val CODE_P2P = '4'
+    }
 
     private val zone: ZoneId = ZoneId.systemDefault()
     private val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
@@ -61,22 +63,15 @@ object ScheduleHistory {
         override fun hashCode(): Int = 31 * date.hashCode() + slots.contentHashCode()
     }
 
-    /**
-     * The status a slot is filed under.
-     *
-     * p2p is checked before [RoomStatus.isOffline] on purpose: that helper counts p2p as offline
-     * because the recorder cannot capture a WebRTC show, but for "did this room have a show" it is
-     * open — it is a paid show the platform is running, and the grid colours it like one.
-     */
-    fun code(status: String): Char = when {
-        RoomStatus.isRtc(status) -> CODE_P2P
-        RoomStatus.isOffline(status) -> CLOSED
-        RoomStatus.isPublic(status) -> CODE_PUBLIC
-        RoomStatus.isGroupShow(status) -> CODE_TICKET
-        else -> CODE_PRIVATE
+    fun code(status: String): Char = when (status) {
+        LiveState.LIVE.name, "public" -> CODE_PUBLIC
+        "group", "groupShow", "ticket" -> CODE_TICKET
+        "private" -> CODE_PRIVATE
+        "p2p", "p2pVoice" -> CODE_P2P
+        LiveState.OFFLINE.name, LiveState.ENDED.name -> CLOSED
+        else -> UNKNOWN
     }
 
-    /** The user's rule: everything that is not closed counts as open, whatever kind of show it is. */
     fun isOpen(code: Char): Boolean = code != CLOSED && code != UNKNOWN
 
     fun slotOf(now: Long): Int {
@@ -95,10 +90,10 @@ object ScheduleHistory {
         val slot = slotOf(now)
         var changed = false
         statuses.forEach { (roomId, status) ->
-            if (status.isEmpty()) return@forEach
+            val code = code(status)
+            if (code == UNKNOWN) return@forEach
             val codes = rooms.computeIfAbsent(roomId) { ConcurrentHashMap() }
                 .computeIfAbsent(day) { CharArray(SLOTS_PER_DAY) { UNKNOWN } }
-            val code = code(status)
             synchronized(codes) {
                 if (codes[slot] != code) {
                     codes[slot] = code

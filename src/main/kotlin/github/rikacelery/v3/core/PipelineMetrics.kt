@@ -107,46 +107,6 @@ object PipelineMetrics {
         actors.remove(name, stat)
     }
 
-    // ── CDN attribution for media traffic ─────────────────────────────────────
-
-    private val cdnServed = ConcurrentHashMap<String, AtomicLong>()
-    private val cdnServeFailures = ConcurrentHashMap<String, AtomicLong>()
-
-    /**
-     * One segment actually fetched from [host] — the host whose rewritten URL served the bytes,
-     * after any failover, not the host the selector first picked.
-     *
-     * Deliberately separate from `CdnSelector`'s `totalSuccesses`: that one also counts master
-     * playlist fetches and skips sub-millisecond downloads, so it cannot answer "which CDN carried
-     * the media traffic".
-     */
-    fun recordCdnServed(host: String, durationMs: Long) {
-        cdnServed.bump(host)
-        cdnSegmentDuration.computeIfAbsent(host) { DurationHistogram(SEGMENT_BUCKETS) }
-            .observe(durationMs / 1000.0)
-    }
-
-    /**
-     * Actual segment fetch time per host, as a histogram.
-     *
-     * `xhrec_cdn_estimated_duration_ms` is the *prediction* the selector ranks on, built from an
-     * EWMA; this is what the downloads actually took. Without it there is no way to tell a host that
-     * is predicted slow from one that is measured slow, or to notice that the estimate has drifted
-     * away from reality.
-     *
-     * Buckets are chosen around the downloader's own budgets (`downloaderStallTimeout` 5s,
-     * `downloaderAttemptTimeout` 25s), so a bucket boundary is where behaviour changes.
-     */
-    private val cdnSegmentDuration = ConcurrentHashMap<String, DurationHistogram>()
-
-    /**
-     * A segment this host failed to deliver (transport error, stall, 5xx). An expired assignment
-     * (404/403) is not attributed to the host, matching the selector's own penalty rule.
-     */
-    fun recordCdnServeFailure(host: String) {
-        cdnServeFailures.bump(host)
-    }
-
     // ── Live event source ─────────────────────────────────────────────────────
 
     /**
@@ -291,24 +251,6 @@ object PipelineMetrics {
             sb.appendLine("xhrec_actor_handle_seconds_total{actor=\"$actor\"} ${stat.handleNanos.get() / 1_000_000_000.0}")
         }
 
-        family(sb, "xhrec_cdn_segments_served_total", "Segments actually served by this CDN host", "counter")
-        cdnServed.forEach { (host, count) ->
-            sb.appendLine("xhrec_cdn_segments_served_total{host=\"$host\"} ${count.get()}")
-        }
-
-        family(sb, "xhrec_cdn_segment_failures_total", "Segments this CDN host failed to deliver", "counter")
-        cdnServeFailures.forEach { (host, count) ->
-            sb.appendLine("xhrec_cdn_segment_failures_total{host=\"$host\"} ${count.get()}")
-        }
-
-        if (cdnSegmentDuration.isNotEmpty()) {
-            // Declared once: a repeated HELP/TYPE block makes strict scrapers reject the payload.
-            family(sb, "xhrec_cdn_segment_duration_seconds", "Actual segment fetch time per CDN host", "histogram")
-            cdnSegmentDuration.forEach { (host, histogram) ->
-                histogram.appendSeries(sb, "xhrec_cdn_segment_duration_seconds", "host=\"$host\"")
-            }
-        }
-
         // Losing the WebSocket is not fatal but it is silent: room status changes stop arriving, so
         // rooms sit armed and unrecorded until the periodic refresh happens to notice.
         val (poolCount, poolsUp) = wsPoolCounts()
@@ -363,7 +305,7 @@ object PipelineMetrics {
      * (`downloaderStallTimeout` 5s, `downloaderAttemptTimeout` 25s) so a boundary is where the
      * behaviour, not just the number, changes.
      */
-    private val SEGMENT_BUCKETS = doubleArrayOf(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0)
+    internal val SEGMENT_BUCKETS = doubleArrayOf(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0)
 
     /**
      * Fixed-bucket latency histogram, rendered in the Prometheus text format.

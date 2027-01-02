@@ -2,6 +2,8 @@
 # This should work in place for testing, but to use it elsewhere, there are things
 # that you will need to update manually if you are familiar with docker.
 # For localhost use https://localhost:8090
+# Run from this directory: cd docker && docker compose up -d --build
+# Relative volumes resolve to docker/config, docker/recordings and docker/tmp.
 services:
   xhrec:
     build:
@@ -10,29 +12,55 @@ services:
     container_name: xhrec
     stop_grace_period: 5m
     restart: unless-stopped
+    # Headroom for JVM heap + Metaspace/code/native/threads. Default JVM budget below measures
+    # ~129MiB warm and typically ~147-171MiB at 32 synthetic rooms; 128-room stress measured
+    # ~224-281MiB RSS, so raise memory/Xmx together for heavier real workloads.
+    mem_limit: 384m
     ports:
       - 8090:8090
     environment:
       TZ: "America/Chicago"  # Update to your local time zone
-      # --- Required: point the app at the mounted volumes below. The
-      # app's own built-in defaults are relative paths under /app and
-      # do NOT know about these mounts, so these three must be set. ---
+      # --- Paths to the mounted /app/config and /app/recordings volumes. ---
       XHREC_OUTPUT: /app/recordings
-      XHREC_FILE: /app/config/list.conf
-      XHREC_USERS: /app/config/users.txt
+      XHREC_TMP: /app/tmp
+      # XhRec 2 room catalog (RoomCatalog v2 JSON; list.conf/users.txt are no longer read).
+      XHREC_FILE: /app/config/rooms.json
       XHREC_POST: /app/config/postprocessor.json
+      # Optional per-platform JSON config files. Each adapter also has defaults,
+      # so a missing file is allowed.
+      XHREC_CB_CONFIG: /app/config/chaturbate.json
+      XHREC_XHLIVE_CONFIG: /app/config/xhamsterlive.json
+      XHREC_MANYVIDS_CONFIG: /app/config/manyvids.json
+      # Optional global rolling-24h token budget for XHamsterLive paid shows (0 = unlimited).
+      # Flag > env > payments.json value > 0; an explicit value overrides and is written back.
+      # XHREC_DAILYTOKENS: 500
+      # JVM memory budget (docker/entrypoint.sh defaults: -Xms32m -Xmx160m SerialGC, 2 CPUs, 8 coroutine workers).
+      # XHREC_JAVA_XMS: -Xms32m
+      # XHREC_JAVA_XMX: -Xmx160m
+      # XHREC_JAVA_GC: -XX:+UseSerialGC
+      # XHREC_JAVA_CPU: -XX:ActiveProcessorCount=2
+      # XHREC_JAVA_WORKERS: -Dkotlinx.coroutines.scheduler.max.pool.size=8
+      # XHREC_JAVA_OPTS: "-Xms64m -Xmx256m -XX:+UseG1GC"  # full replacement; empty = JVM defaults
+      # Shared HTTP transports bound in-flight OkHttp calls; invalid values fall back to 256.
+      # XHREC_HTTP_MAX_REQUESTS: 256
       # --- Optional: uncomment to override the app's own defaults. ---
       # XHREC_TLS: true          # Enable/disable HTTPS with a self-signed cert (default: true)
       # XHREC_PORT: 8090         # Must match the ports mapping and Dockerfile EXPOSE above if changed
-      # XHREC_TMP: tmp           # Scratch space for in-progress downloads; relative to /app (ephemeral) by default
+      # XHREC_API_TOKEN: change-me  # Protect HTTP API and WebUI; prefer a Docker secret/managed env value.
+      # ManyVids uses the separately deployed multi-platform HTTP daemon, not a sidecar in this container.
+      # XHREC_MANYVIDS_PROXY_URL: http://manyvids-proxy:8091
+      # XHREC_MANYVIDS_PROXY_TOKEN: same-token-as-daemon
 
     volumes:
-      # Mount configuration files/templates directory
+      # /app/config holds rooms.json, payments.json, postprocessor.json and the optional
+      # per-platform JSON files. Keep it persistent and back it up: payments.json is the only
+      # local record of paid-show obligations and spend. A corrupt ledger fails closed; do not
+      # delete it to "reset" spend. Run only one XhRec instance for a given account/config dir.
       - ./config:/app/config
       # Mount directory where recorded video streams are saved
       - ./recordings:/app/recordings
-      # Optional tmp dir for in-progress downloads
-      # ./tmp/:/app/tmp
+      # In-progress downloads (retained until Writer finalizes them).
+      - ./tmp:/app/tmp
     logging:
       driver: "json-file"
       options:

@@ -76,7 +76,15 @@ class WriterSmallFileTest {
 
             assertTrue(published.none { it is WriterFatal })
             assertTrue(published.filterIsInstance<FileReady>().none { it.roomId == 1L })
-            assertEquals(setOf(roomTwoFile), tmpDir.listFiles()?.toSet() ?: emptySet())
+            // Room 1 and room 2 close concurrently on the IO dispatcher. Waiting for room 2's
+            // FileReady does not guarantee room 1's small-file delete has finished yet.
+            val deadline = System.currentTimeMillis() + 5_000
+            var remaining = tmpDir.listFiles()?.toSet() ?: emptySet()
+            while (remaining != setOf(roomTwoFile) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+                remaining = tmpDir.listFiles()?.toSet() ?: emptySet()
+            }
+            assertEquals(setOf(roomTwoFile), remaining)
         } finally {
             writer.stop()
             tmpDir.deleteRecursively()
@@ -93,12 +101,9 @@ class WriterSmallFileTest {
     fun `a write that arrives after the close is dropped instead of failing`() {
         val tmpDir = Files.createTempDirectory("writer-late-write-").toFile()
         val file = File(tmpDir, "room-init.mp4")
-        val eventFile = File(tmpDir, "room-init.mp4.event")
         val active = ActiveFile(
             file = file,
-            eventFile = eventFile,
             fos = FileOutputStream(file),
-            eventFos = FileOutputStream(eventFile),
             roomId = 1,
             roomName = "room",
             startTime = Instant.parse("2026-01-01T00:00:00Z"),
@@ -106,13 +111,10 @@ class WriterSmallFileTest {
         )
 
         try {
-            assertTrue(active.writeEvent("{\"type\":\"first\"}\n"), "a frame written before the close must land")
             active.closeStreams()
 
-            assertFalse(active.writeEvent("{\"type\":\"late\"}\n"), "a late frame must be dropped")
             assertFalse(active.write(byteArrayOf(1, 2, 3)), "late media bytes must be dropped")
             assertEquals(0L, active.bytesWritten, "dropped bytes must not be counted as written")
-            assertEquals("{\"type\":\"first\"}\n", eventFile.readText(), "the sidecar keeps only what landed")
         } finally {
             active.dispose()
             tmpDir.deleteRecursively()

@@ -16,5 +16,5 @@ import ch.qos.logback.classic.spi.IThrowableProxy
 class MaskingThrowableProxyConverter : ThrowableProxyConverter() {
 
     protected override fun throwableProxyToString(tp: IThrowableProxy): String =
-        MaskingMessageConverter.mask(super.throwableProxyToString(tp))
+        MaskingMessageConverter.maskForSensitiveOutput(super.throwableProxyToString(tp))
 }

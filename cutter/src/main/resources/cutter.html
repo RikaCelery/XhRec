@@ -573,6 +573,12 @@
                         else message.value = '请先用 I 或「＋片段」设置开始标记'
                         return
                     }
+                    // I after a finished segment starts the next segment instead of pulling
+                    // the selected segment's start past its end (which used to be rejected).
+                    if (which === 'start' && s.end != null && round3(currentTime.value) >= s.end) {
+                        addSegmentAtPlayhead()
+                        return
+                    }
                     if (updateSegment(s, which === 'start' ? currentTime.value : s.start, which === 'end' ? currentTime.value : s.end)) sortSegments()
                 }
                 function editSegmentInput(i, which, e) {
@@ -1872,10 +1878,41 @@
                 }
 
                 // ------------------------------------------------------- shortcuts
+                // Text-entry controls keep their native Space/arrow behavior. Buttons,
+                // links, checkboxes and radios must never receive a shortcut's key event
+                // (or a synthesized click) just because they still have focus.
+                function isShortcutSuppressedTarget(target) {
+                    const tag = (target && target.tagName) || ''
+                    if (target && target.isContentEditable) return true
+                    if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+                    if (tag !== 'INPUT') return false
+                    const type = String(target.type || 'text').toLowerCase()
+                    return !['button', 'submit', 'reset', 'checkbox', 'radio'].includes(type)
+                }
+                function isSpaceKey(e) {
+                    return e.code === 'Space' || e.key === ' '
+                }
+                let spaceShortcutDown = false
+                let suppressSpaceClick = false
+                let suppressSpaceClickTimer = 0
+                function blockKeyboardEvent(e) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.stopImmediatePropagation()
+                }
+                function armSpaceClickSuppression(ms) {
+                    suppressSpaceClick = true
+                    clearTimeout(suppressSpaceClickTimer)
+                    suppressSpaceClickTimer = setTimeout(() => { suppressSpaceClick = false }, ms)
+                }
+                function resetSpaceShortcut() {
+                    spaceShortcutDown = false
+                    suppressSpaceClick = false
+                    clearTimeout(suppressSpaceClickTimer)
+                    suppressSpaceClickTimer = 0
+                }
                 function onKeyDown(e) {
-                    const tag = (e.target && e.target.tagName) || ''
-                    if (e.isComposing || e.target?.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT' ||
-                        (tag === 'INPUT' && !['button', 'submit', 'reset', 'checkbox', 'radio'].includes(e.target.type))) return
+                    if (e.isComposing || isShortcutSuppressedTarget(e.target)) return
                     if (!detail.value) return
                     const key = e.key
                     const mod = e.ctrlKey || e.metaKey
@@ -1888,7 +1925,11 @@
                     if (mod && !['ArrowLeft', 'ArrowRight'].includes(key)) return
                     if (![' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ',', '<', '.', '>', 'Backspace', 'Delete', 'Escape', '_', '+', 'i', 'o', 'b', 'e', 'j', 'k', 'l'].includes(key.length === 1 ? command : key)) return
                     // Capture before focused buttons/links synthesize a click or scroll.
-                    e.preventDefault(); e.stopImmediatePropagation()
+                    if (isSpaceKey(e)) {
+                        spaceShortcutDown = true
+                        armSpaceClickSuppression(1000)
+                    }
+                    blockKeyboardEvent(e)
                     if (e.repeat && [' ', 'i', 'o', 'b', 'e', '+', 'Delete'].includes(key)) return
                     if (e.altKey && key === 'ArrowLeft') { e.preventDefault(); return jumpKeyframe(-1) }
                     if (e.altKey && key === 'ArrowRight') { e.preventDefault(); return jumpKeyframe(1) }
@@ -1915,6 +1956,25 @@
                         case 'Escape': e.preventDefault(); return cancelDrag()
                         default: return
                     }
+                }
+                function onKeyUp(e) {
+                    if (!isSpaceKey(e)) return
+                    // Use the same predicate as keydown: a focused checkbox/radio/button
+                    // input is not a text field, so its native Space activation must not run.
+                    if (!spaceShortcutDown && (isShortcutSuppressedTarget(e.target) || !detail.value)) return
+                    blockKeyboardEvent(e)
+                    if (spaceShortcutDown) {
+                        spaceShortcutDown = false
+                        armSpaceClickSuppression(50)
+                    }
+                }
+                function onGlobalClick(e) {
+                    if (!suppressSpaceClick || e.detail !== 0) return
+                    const target = e.target
+                    if (!target || typeof target.closest !== 'function') return
+                    if (!target.closest('button, a[href], input, select, label, summary, [role="button"]')) return
+                    blockKeyboardEvent(e)
+                    suppressSpaceClick = false
                 }
 
                 // ------------------------------------------------------------ lanes
@@ -2764,12 +2824,11 @@
                     window.addEventListener('pointerup', endDrag)
                     window.addEventListener('pointercancel', endDrag)
                     window.addEventListener('blur', endDrag)
+                    window.addEventListener('blur', resetSpaceShortcut)
                     window.addEventListener('keydown', onKeyDown, true)
-                    window.addEventListener('keyup', e => {
-                        if (e.code === 'Space' && detail.value && !e.target?.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName)) {
-                            e.preventDefault(); e.stopImmediatePropagation()
-                        }
-                    }, true)
+                    window.addEventListener('keyup', onKeyUp, true)
+                    window.addEventListener('click', onGlobalClick, true)
+                    window.addEventListener('pointerdown', resetSpaceShortcut, true)
                     const initialParams = new URLSearchParams(location.search)
                     restorePreferences()
                     await loadHealth()
@@ -2844,6 +2903,10 @@
                 <div v-if="health" class="text-xs mono" :class="health.scanning ? 'text-amber-400' : 'text-emerald-500'">
                     {{ health.scanning ? '扫描中…' : 'idle' }}
                 </div>
+                <a href="/quick" title="所有录像的缩略图轨道总览与快速批量删除"
+                   class="text-xs px-3 py-1 rounded border border-rose-800 text-rose-300 hover:bg-rose-950/60">
+                    快速删除
+                </a>
                 <button @click="rescan" :disabled="scanning"
                         class="text-xs px-3 py-1 rounded border border-gray-700 hover:bg-gray-800 disabled:opacity-50">
                     {{ scanning ? '扫描中…' : '重新扫描' }}

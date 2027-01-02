@@ -6,6 +6,7 @@ import github.rikacelery.v3.events.DownloadStarted
 import github.rikacelery.v3.events.RecordingStarted
 import github.rikacelery.v3.events.RecordingStopped
 import github.rikacelery.v3.events.SegmentDownloaded
+import github.rikacelery.v3.utils.CdnSelector
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -40,6 +41,31 @@ class MetricPrometheusTextTest {
             assertEquals(1, metadataCount(text, "# HELP", "xhrec_quality"))
             assertTrue("xhrec_attempted_total{roomId=\"1\"} 1" in text, text)
             assertTrue("xhrec_attempted_total{roomId=\"2\"} 1" in text, text)
+        } finally {
+            metric.stop()
+        }
+    }
+
+    @Test
+    fun `CDN metrics separate pools, normalized estimates and actual transfer time`() = runTest {
+        var nanos = 0L
+        val first = CdnSelector("primary", nanoTime = { nanos })
+        val second = CdnSelector("secondary")
+        val hosts = listOf("shared.host")
+        val metric = MetricComponent(EventBus(), this, listOf(first, second))
+        try {
+            first.acquire(CdnSelector.Kind.SEGMENT, hosts).use {
+                nanos += 250_000_000
+                it.success(524_288)
+            }
+            second.acquire(CdnSelector.Kind.PLAYLIST, hosts).use {
+                val text = metric.prometheusText()
+                val labels = "pool=\"primary\",host=\"shared.host\""
+                assertTrue("xhrec_cdn_segment_ms_per_mib{$labels} 500.0" in text)
+                assertTrue("xhrec_cdn_segment_duration_seconds_sum{$labels} 0.25" in text)
+                assertTrue("""xhrec_cdn_in_flight{pool="secondary",host="shared.host",kind="playlist"} 1""" in text)
+                assertEquals(1, metadataCount(text, "# TYPE", "xhrec_cdn_segment_duration_seconds"))
+            }
         } finally {
             metric.stop()
         }
