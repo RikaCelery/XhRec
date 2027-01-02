@@ -38,7 +38,8 @@ class ChaturbateAdapter(
 
     override fun defaultAccounts(): Set<AccountRef> = ChaturbateConfig.defaultAccountRefs(config.accounts)
 
-    override val events: PlatformEventSource? = null
+    private val eventSource = ChaturbateEventSource(apiClient, httpClientProvider)
+    override val events: PlatformEventSource? = eventSource
     override val grants: GrantExecutor? = null
 
     override fun validatePolicy(policy: JsonObject) = ChaturbateAccessPolicy.validate(policy)

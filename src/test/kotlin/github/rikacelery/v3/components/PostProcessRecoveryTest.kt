@@ -48,6 +48,7 @@ class PostProcessRecoveryTest {
         val v1Final = File(dir, "Legacy_room-2026-12-30-061500-35m10s.ts").also { sample(it) }
         val initStart = startMs(7, 0)
         val init = File(dir, "Bob-2026-12-30-070000-43-2-1-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-init.mp4").also { sample(it) }
+        val initEvent = File(dir, init.name + ".event").apply { writeText("{\"type\":\"newChatMessage\"}\n") }
         val initEnd = initStart + 45_123L
         assertTrue(init.setLastModified(initEnd))
 
@@ -78,6 +79,8 @@ class PostProcessRecoveryTest {
         assertFalse(init.exists())
         assertEquals("Bob-2026-12-30-070000-43-2-1-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-45s.mp4", bob.file.name)
         assertTrue(bob.file.exists())
+        assertEquals("{\"type\":\"newChatMessage\"}\n", File(bob.file.absolutePath + ".event").readText())
+        assertFalse(initEvent.exists())
         assertTrue(tiny.exists() && unrelated.exists() && fixed.exists() && event.exists() && hidden.exists())
     }
 

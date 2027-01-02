@@ -7,6 +7,7 @@ import github.rikacelery.v3.core.EventBus
 import github.rikacelery.v3.data.StreamData
 import github.rikacelery.v3.data.StreamEnd
 import github.rikacelery.v3.data.StreamStart
+import github.rikacelery.v3.data.RecordingAttachment
 import github.rikacelery.v3.events.EndReason
 import github.rikacelery.v3.platform.FileKey
 import github.rikacelery.v3.data.DataChannelMsg
@@ -27,6 +28,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import org.slf4j.LoggerFactory
 
 data class ActiveFile(
     val file: File,
@@ -38,7 +40,12 @@ data class ActiveFile(
     val key: FileKey? = null,
     var bytesWritten: Long = 0
 ) {
+    companion object {
+        private val log = LoggerFactory.getLogger(ActiveFile::class.java)
+    }
+
     private val streamLock = Any()
+    private val attachmentStreams = linkedMapOf<String, FileOutputStream>()
 
     @Volatile
     private var closed = false
@@ -51,18 +58,42 @@ data class ActiveFile(
         true
     }
 
-    /** Closes the stream exactly once. An in-flight write either lands or is skipped. */
+    /** Appends supplementary bytes to the sidecar for [extension]; false once closed. */
+    fun writeAttachment(extension: String, bytes: ByteArray): Boolean = synchronized(streamLock) {
+        if (closed) return false
+        val stream = attachmentStreams.getOrPut(extension) {
+            FileOutputStream(File(file.absolutePath + "." + extension))
+        }
+        stream.write(bytes)
+        true
+    }
+
+    fun attachmentExtensions(): Set<String> = synchronized(streamLock) { attachmentStreams.keys.toSet() }
+
+    /** Closes video and attachment streams exactly once. An in-flight write either lands or is skipped. */
     fun closeStreams() {
         synchronized(streamLock) {
             if (closed) return
             closed = true
-            fos.close()
+            try {
+                fos.close()
+            } catch (e: Exception) {
+                log.error("roomId=$roomId failed to close fos: ${e.message}", e)
+            }
+            for ((extension, stream) in attachmentStreams) {
+                try {
+                    stream.close()
+                } catch (e: Exception) {
+                    log.error("roomId=$roomId failed to close attachment {}: {}", extension, e.message)
+                }
+            }
         }
     }
 
     fun dispose() {
         closeStreams()
         file.delete()
+        attachmentExtensions().forEach { File(file.absolutePath + "." + it).delete() }
     }
 }
 
@@ -74,7 +105,8 @@ class WriterComponent(
     eventBus: EventBus,
     parentScope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val output: SendChannel<FileReady>? = null
+    private val output: SendChannel<FileReady>? = null,
+    private val attachments: Channel<RecordingAttachment>? = null,
 ) : Actor<Any>("WriterComponent", eventBus, parentScope) {
 
     private val files = ConcurrentHashMap<Long, ActiveFile>()
@@ -85,10 +117,24 @@ class WriterComponent(
     private val workersJob = SupervisorJob(scope.coroutineContext[Job])
     private val workersScope = CoroutineScope(scope.coroutineContext + workersJob)
     private var pumpJob: Job? = null
+    private var attachmentsJob: Job? = null
     private val timeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmmss")
         .withZone(ZoneId.systemDefault())
 
     override suspend fun onStart(scope: CoroutineScope) {
+        attachmentsJob = attachments?.let { channel ->
+            scope.launch {
+                for (attachment in channel) {
+                    try {
+                        recordAttachment(attachment)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.error("roomId={} failed to write attachment .{}: {}", attachment.roomId, attachment.extension, e.message)
+                    }
+                }
+            }
+        }
         pumpJob = scope.launch {
             while (true) {
                 val msg = dataChannel.receiveCatching().getOrNull() ?: break
@@ -117,10 +163,22 @@ class WriterComponent(
     }
 
     suspend fun close() {
+        attachments?.close()
+        attachmentsJob?.join()
         dataChannel.close()
         pumpJob?.join()
         output?.close()
         stop()
+    }
+
+    private suspend fun recordAttachment(attachment: RecordingAttachment) {
+        val active = files[attachment.roomId] ?: return
+        val written = withContext(ioDispatcher) {
+            active.writeAttachment(attachment.extension, attachment.bytes)
+        }
+        if (!written) {
+            logger.trace("roomId={} attachment .{} arrived after the file was closed", attachment.roomId, attachment.extension)
+        }
     }
 
     private suspend fun handleCommand(msg: DataChannelMsg) {
@@ -268,8 +326,24 @@ class WriterComponent(
 
                 if (finalFile.length() == 0L) {
                     finalFile.delete()
+                    active.attachmentExtensions().forEach { extension ->
+                        File(finalFile.absolutePath + "." + extension).delete()
+                        File(active.file.absolutePath + "." + extension).delete()
+                    }
                     logger.info("Remove empty file: ${finalFile.absolutePath}, reason=$reason")
                     return@withContext
+                }
+
+                for (extension in active.attachmentExtensions()) {
+                    val source = File(active.file.absolutePath + "." + extension)
+                    if (!source.exists()) continue
+                    val destination = File(finalFile.absolutePath + "." + extension)
+                    try {
+                        Files.move(source.toPath(), destination.toPath())
+                        if (destination.length() == 0L) destination.delete()
+                    } catch (e: Exception) {
+                        logger.warn("Failed to move attachment {}: {}", source.absolutePath, e.message)
+                    }
                 }
 
                 hooks.forEach { it.afterFileClosed(active.roomId, finalFile) }

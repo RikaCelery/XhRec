@@ -7,6 +7,7 @@ import github.rikacelery.v3.platform.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import github.rikacelery.v3.utils.LogLevels
@@ -22,7 +23,8 @@ class RoomComponent(
     private val scheduler: SchedulerComponent,
     private val tuning: RuntimeTuning,
     events: EventBus,
-    parent: CoroutineScope
+    parent: CoroutineScope,
+    private val attachments: SendChannel<RecordingAttachment>? = null,
 ) : Actor<Any>("RoomComponent", events, parent) {
     private var catalog = RoomCatalog()
     private val initialized = CompletableDeferred<Unit>()
@@ -61,6 +63,16 @@ class RoomComponent(
         }
         subscribe(CommandEnvelope::class)
         live.update(catalog.rooms)
+        if (attachments != null) {
+            workScope.launch {
+                live.generate(attachments) {
+                    scheduler.snapshot()
+                        .filter { it.state == SchedulerState.Recording }
+                        .map { it.roomId }
+                        .toSet()
+                }
+            }
+        }
         for (room in catalog.rooms) {
             SensitiveStringRegistry.maskRoom(room.id, room.name)
             if (room.channel.key.platform in registry.ids) {

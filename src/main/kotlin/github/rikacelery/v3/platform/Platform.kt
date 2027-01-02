@@ -1,6 +1,7 @@
 package github.rikacelery.v3.platform
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
 
@@ -38,7 +39,12 @@ fun interface PreviewProvider { suspend fun snapshot(channel: ChannelKey): ByteA
 fun interface AvatarProvider { suspend fun avatar(channel: ChannelKey): ByteArray? }
 fun interface ChannelResolver { suspend fun resolve(input: String): ChannelRef }
 fun interface BroadcastMonitor { suspend fun read(channel: ChannelKey): BroadcastObservation }
-fun interface PlatformEventSource { fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation> }
+data class PlatformLiveMessage(val channel: ChannelKey, val type: String, val data: JsonObject)
+fun interface PlatformEventSource {
+    fun observe(channels: Set<ChannelKey>): Flow<BroadcastObservation>
+    /** Full live messages for active recordings; adapters without message support emit none. */
+    fun observeMessages(channels: Set<ChannelKey>): Flow<PlatformLiveMessage> = emptyFlow()
+}
 @kotlinx.serialization.Serializable
 enum class LiveState { LIVE, OFFLINE, ENDED, UNKNOWN }
 data class BroadcastObservation(val channel: ChannelKey, val state: LiveState, val observedAt: Instant, val version: Long? = null, val episode: EpisodeKey? = null, val accessKind: String? = null)

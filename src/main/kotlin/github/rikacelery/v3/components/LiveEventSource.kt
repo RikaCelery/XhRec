@@ -5,7 +5,11 @@ import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.collect
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.time.Instant
 
 /**
  * Shares one platform subscription among a bounded batch of rooms.
@@ -23,14 +27,19 @@ class LiveEventSource(
     private val events: EventBus,
     /** Maximum rooms multiplexed into one platform subscription; XHLive sends six topics per room. */
     private val channelsPerSubscription: Int = 24,
+    /** Full recording-event subscriptions are much heavier (32 topics per recording room). */
+    private val channelsPerEventSubscription: Int = 6,
     private val deliver: suspend (BroadcastObservation) -> Unit
-) {
+) : RecordingAttachmentGenerator {
     init { require(channelsPerSubscription > 0) { "channelsPerSubscription must be positive" } }
 
     private val logger = org.slf4j.LoggerFactory.getLogger(LiveEventSource::class.java)
     private val subscriptions = mutableMapOf<List<ChannelKey>, Job>()
+    @Volatile
+    private var roomsById: Map<Long, Room> = emptyMap()
 
     fun update(rooms: List<Room>) {
+        roomsById = rooms.associateBy { it.id }
         val keys = rooms.map { it.channel.key }.toSet()
         // Stable ordering keeps existing chunks intact when a room is added at the end or removed.
         val wanted = keys.groupBy { it.platform.value }.toSortedMap().values.flatMap { platformKeys ->
@@ -69,6 +78,60 @@ class LiveEventSource(
                 }
             }
             subscriptions[group] = job
+        }
+    }
+
+    override suspend fun generate(
+        output: SendChannel<RecordingAttachment>,
+        recordingRoomIds: () -> Set<Long>,
+    ) = supervisorScope {
+        val jobs = mutableMapOf<List<ChannelKey>, Job>()
+        try {
+            while (isActive) {
+                val activeIds = recordingRoomIds()
+                val keys = roomsById.values
+                    .filter { it.id in activeIds }
+                    .map { it.channel.key }
+                    .filter { registry[it.platform]?.events != null }
+                    .toSet()
+                val wanted = keys.groupBy { it.platform.value }.toSortedMap().values.flatMap { platformKeys ->
+                    platformKeys.sortedBy { it.nativeId }.chunked(channelsPerEventSubscription)
+                }
+                for (removed in jobs.keys - wanted.toSet()) jobs.remove(removed)?.cancel()
+                for (group in wanted) {
+                    if (group in jobs) continue
+                    val source = registry[group.first().platform]?.events ?: continue
+                    jobs[group] = launch {
+                        var backoff = tuning.webSocketReconnectInitial
+                        while (isActive) {
+                            try {
+                                source.observeMessages(group.toSet()).collect { msg ->
+                                    val roomId = roomsById.values.firstOrNull { it.channel.key == msg.channel }?.id
+                                        ?: return@collect
+                                    val line = buildJsonObject {
+                                        put("type", msg.type)
+                                        put("recordedAt", Instant.now().toString())
+                                        put("data", msg.data)
+                                    }.toString() + "\n"
+                                    output.send(
+                                        RecordingAttachment(roomId, extension = "event", bytes = line.encodeToByteArray())
+                                    )
+                                }
+                                backoff = tuning.webSocketReconnectInitial
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                logger.warn("Recording attachment stream failed for platform {}: {}", group.first().platform.value, e.javaClass.simpleName)
+                            }
+                            delay(backoff)
+                            backoff = (backoff * 2).coerceAtMost(tuning.webSocketReconnectMax)
+                        }
+                    }
+                }
+                delay(500)
+            }
+        } finally {
+            jobs.values.forEach { it.cancel() }
         }
     }
 }

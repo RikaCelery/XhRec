@@ -62,9 +62,13 @@ class RecorderRuntime(
     val history get() = predictions.history
     val metrics = MetricComponent(bus, scope, cdnSelectors)
     val processors = PostProcessorComponent(readyFiles, bus, scope)
+    private val recordingAttachments = Channel<RecordingAttachment>(capacity = 1024)
     private val writer = WriterComponent(data, config.tmpDir, minOutputBytes = minOutputBytes,
-        eventBus = bus, parentScope = scope, output = readyFiles)
-    private val rooms = RoomComponent(registry, ConfigComponent(File(config.configPath)), scheduler, tuning, bus, scope)
+        eventBus = bus, parentScope = scope, output = readyFiles, attachments = recordingAttachments)
+    private val rooms = RoomComponent(
+        registry, ConfigComponent(File(config.configPath)), scheduler, tuning, bus, scope,
+        attachments = recordingAttachments
+    )
     private val actors = listOf(metrics, writer, scheduler, rooms)
 
     suspend fun start() {
@@ -197,6 +201,7 @@ class RecorderRuntime(
         accountRefresh?.cancelAndJoin()
         spyHeartbeats?.cancelAndJoin()
         rooms.close()
+        recordingAttachments.close()
         scheduler.close()
         writer.close()
         processors.close()

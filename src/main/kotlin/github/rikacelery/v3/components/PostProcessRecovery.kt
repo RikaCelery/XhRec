@@ -108,6 +108,17 @@ internal suspend fun recoverPendingPostprocessing(tmpDir: File, minBytes: Long):
                 }
                 try {
                     Files.move(original.toPath(), destination.toPath())
+                    // Keep sidecars (e.g. .event attachments) paired with the sealed recording.
+                    tmpDir.listFiles().orEmpty()
+                        .filter { it.isFile && it.name.startsWith(original.name + ".") }
+                        .forEach { sidecar ->
+                            val suffix = sidecar.name.removePrefix(original.name)
+                            runCatching {
+                                Files.move(sidecar.toPath(), File(tmpDir, destination.name + suffix).toPath())
+                            }.onFailure {
+                                recoveredLogger.warn("Could not move interrupted recording attachment {}: {}", sidecar.name, it.javaClass.simpleName)
+                            }
+                        }
                     recoveredLogger.info("Sealed interrupted recording {} -> {}", original.name, destination.name)
                     file = destination
                 } catch (e: Exception) {
@@ -137,4 +148,3 @@ internal fun RecoveredRecording.toFileReady(rooms: List<Room>): FileReady {
         quality = room?.settings?.quality.orEmpty(),
     )
 }
-
