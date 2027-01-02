@@ -17,7 +17,7 @@ import github.rikacelery.v3.utils.LogSafe
 import github.rikacelery.v3.utils.SensitiveStringRegistry
 import github.rikacelery.v3.utils.StateChangeTracker
 
-private data class Resolved(val request: CommandEnvelope, val ref: ChannelRef?)
+private data class Resolved(val request: CommandEnvelope, val ref: ChannelRef?, val error: String? = null)
 private data class Observed(val value: BroadcastObservation, val pollRevision: Long?, val roomId: Long? = null)
 private data object PollAll
 
@@ -151,7 +151,11 @@ class RoomComponent(
             is CommandEnvelope -> if (msg.active) respond(msg) { command(msg) }
             is Resolved -> if (msg.request.active) respond(msg.request) {
                 require(!stopping) { "Shutting down" }
-                val ref = requireNotNull(msg.ref) { "Channel resolution failed" }
+                val ref = msg.ref ?: throw IllegalArgumentException(
+                    msg.error?.takeIf { it.isNotBlank() && it != "-" }
+                        ?.let { "Channel resolution failed: $it" }
+                        ?: "Channel resolution failed"
+                )
                 val cmd = msg.request.command as AddRoom
                 require(ref.key.platform == cmd.platform)
                 if (cmd.favorite != null) {
@@ -280,14 +284,19 @@ class RoomComponent(
                     return null
                 }
                 val job = workScope.launch {
+                    var failure: String? = null
                     val ref = try {
                         withTimeout(tuning.playlistFetchTimeout) { adapter.channels.resolve(cmd.name) }
                     } catch (e: Exception) {
                         if (e is CancellationException && !isActive) return@launch
-                        logger.warn("platform={} scope=control action=add event=resolve_failed errorClass={}", cmd.platform.value, LogSafe.errorClass(e))
+                        failure = LogSafe.reason(e)
+                        logger.warn(
+                            "platform={} scope=control action=add event=resolve_failed errorClass={} reason={}",
+                            cmd.platform.value, LogSafe.errorClass(e), failure
+                        )
                         null
                     }
-                    if (env.active) tell(Resolved(env, ref))
+                    if (env.active) tell(Resolved(env, ref, failure))
                 }
                 env.pending?.invokeOnCompletion { job.cancel() }
                 null

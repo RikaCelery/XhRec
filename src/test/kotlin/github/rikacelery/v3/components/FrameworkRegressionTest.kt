@@ -322,6 +322,28 @@ class FrameworkRegressionTest {
         } finally { scope.cancel() }
     }
 
+    @Test fun `failed channel resolution exposes a safe actionable reason`() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val adapter = object : Adapter() {
+            override val channels = ChannelResolver {
+                throw IllegalStateException("chaturbate get_edge_hls_url_ajax blocked (HTTP 403) https://cb.example/room?token=SECRET")
+            }
+        }
+        val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope)
+        try {
+            runtime.start()
+            val e = assertFailsWith<RequestErrorException> {
+                runtime.requests.request<RoomAddedResponse>(AddRoom(id, "blocked-room"))
+            }
+            assertTrue(e.message.orEmpty().contains("Channel resolution failed: chaturbate get_edge_hls_url_ajax blocked (HTTP 403)"))
+            assertFalse(e.message.orEmpty().contains("SECRET"))
+            assertFalse(e.message.orEmpty().contains("https://"))
+            assertTrue(runtime.requests.request<List<Room>>(GetRooms).isEmpty())
+            assertFalse(File(config.configPath).exists())
+            runtime.stop()
+        } finally { scope.cancel() }
+    }
+
     @Test fun `timed out add cannot commit late resolution`() = runBlocking {
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val release = CompletableDeferred<Unit>()

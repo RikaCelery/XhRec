@@ -138,6 +138,35 @@ class ChaturbateAdapterTest {
     }
 
     @Test
+    fun `channel resolver uses context without depending on bulk onlinerooms`() = runTest {
+        val bulkCalls = AtomicInteger(0)
+        val contextCalls = AtomicInteger(0)
+        val a = adapter(config = ChaturbateConfig(bulkUpdate = true, bulkCacheTtlMs = 20_000L)) { req ->
+            when {
+                req.url.encodedPath.endsWith("/affiliates/api/onlinerooms/") -> {
+                    bulkCalls.incrementAndGet()
+                    respond("Too Many Requests", HttpStatusCode.TooManyRequests)
+                }
+                req.url.encodedPath.endsWith("/get_edge_hls_url_ajax/") -> {
+                    contextCalls.incrementAndGet()
+                    jsonResponse("""{"room_status":"public","url":"https://edge.example/alice.m3u8"}""")
+                }
+                req.url.encodedPath.endsWith("/api/chatvideocontext/alice/") -> {
+                    contextCalls.incrementAndGet()
+                    jsonResponse("""{"room_status":"public","hls_source":"https://edge.example/alice.m3u8","broadcaster_username":"Alice"}""")
+                }
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val ref = a.channels.resolve("alice")
+        assertEquals(ChannelKey(CHATURBATE_PLATFORM_ID, "alice"), ref.key)
+        assertEquals("alice", ref.displayName) // edge response carries no broadcaster_username
+        assertEquals(0, bulkCalls.get())
+        assertEquals(1, contextCalls.get())
+        a.close()
+    }
+
+    @Test
     fun `anonymous context calls get_edge_hls_url_ajax first and falls back to chatvideocontext`() = runTest {
         val callOrder = mutableListOf<String>()
         val a = adapter { req ->
