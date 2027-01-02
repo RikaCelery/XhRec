@@ -8,7 +8,7 @@ XhRec 是基于 2.x 平台框架的 Kotlin/JVM 直播录制器：按房间配置
 
 ## 快速开始
 
-要求：JDK 17 与 Gradle wrapper（`./gradlew`）。XhCut 的容器另外需要录制主机上有 ffmpeg。
+要求：OpenJDK/Temurin 17 与 Gradle wrapper（`./gradlew`）。**请使用 OpenJDK/Temurin 17 或官方 Docker 镜像**；Oracle JRE 等严格校验 JCE 的运行环境可能拒绝用于 Chaturbate 浏览器指纹伪装的 BouncyCastle 提供者，并抛出 `SecurityException`（添加房间失败 `JCE cannot authenticate the provider BC`）。XhCut 的容器另外需要录制主机上有 ffmpeg。
 
 ```shell
 ./gradlew build

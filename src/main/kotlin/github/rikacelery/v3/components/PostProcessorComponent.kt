@@ -82,7 +82,7 @@ class PostProcessorComponent(
                                                     } catch (ex: Exception) {
                                                         logger.warn(
                                                             "roomId={} platform=- scope=postprocessor event=file_failed file={} errorClass={} fileKept=true",
-                                                            event.roomId, LogSafe.reason(event.file.name), LogSafe.errorClass(ex)
+                                                            event.roomId, LogSafe.reason(event.file.name), LogSafe.errorClass(ex), ex
                                                         )
                                                     }
                                                 }
@@ -160,7 +160,7 @@ class PostProcessorComponent(
                 } catch (e: Exception) {
                     logger.warn(
                         "roomId={} platform=- scope=postprocessor event=processor_failed processor={} errorClass={} fileKept=true durationMs={}",
-                        event.roomId, processorName, LogSafe.errorClass(e), (System.nanoTime() - processorStarted) / 1_000_000
+                        event.roomId, processorName, LogSafe.errorClass(e), (System.nanoTime() - processorStarted) / 1_000_000, e
                     )
                     listOf(f)
                 }

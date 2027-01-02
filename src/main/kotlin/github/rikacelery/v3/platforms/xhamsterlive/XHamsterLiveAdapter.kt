@@ -621,7 +621,7 @@ class XHamsterLiveAdapter(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        logger.warn("Failed to persist XHammerLive account coins: {}", e.javaClass.simpleName)
+                        logger.warn("Failed to persist XHammerLive account coins: {}", e.javaClass.simpleName, e)
                     }
                 }
             }

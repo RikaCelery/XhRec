@@ -98,7 +98,7 @@ class XHamsterLiveApiClient(
             } catch (e: Exception) {
                 if (stopIf(e)) throw e
                 lastErr = e
-                logger.warn("xhamsterlive host {} request failed: {}", host, e.javaClass.simpleName)
+                logger.warn("xhamsterlive host {} request failed: {}", host, e.javaClass.simpleName, e)
                 failover.markFailure(host)
             }
         }

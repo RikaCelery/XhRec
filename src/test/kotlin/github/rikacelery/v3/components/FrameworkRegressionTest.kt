@@ -330,6 +330,9 @@ class FrameworkRegressionTest {
             }
         }
         val runtime = RecorderRuntime(PlatformRegistry(listOf(adapter)), config, scope)
+        val log = org.slf4j.LoggerFactory.getLogger("RoomComponent") as ch.qos.logback.classic.Logger
+        val app = ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>().also { it.start() }
+        log.addAppender(app)
         try {
             runtime.start()
             val e = assertFailsWith<RequestErrorException> {
@@ -338,10 +341,19 @@ class FrameworkRegressionTest {
             assertTrue(e.message.orEmpty().contains("Channel resolution failed: chaturbate get_edge_hls_url_ajax blocked (HTTP 403)"))
             assertFalse(e.message.orEmpty().contains("SECRET"))
             assertFalse(e.message.orEmpty().contains("https://"))
+            val failure = app.list.single { it.formattedMessage.contains("event=resolve_failed") }
+            val stack = failure.throwableProxy
+            assertNotNull(stack, "resolution failure must carry its throwable for stack logging")
+            assertTrue(stack.className.contains("IllegalStateException"))
+            assertTrue(stack.stackTraceElementProxyArray.any { it.toString().contains("FrameworkRegressionTest") })
+            assertTrue(failure.formattedMessage.contains("reason="))
+            assertFalse(failure.formattedMessage.contains("SECRET"))
             assertTrue(runtime.requests.request<List<Room>>(GetRooms).isEmpty())
             assertFalse(File(config.configPath).exists())
             runtime.stop()
-        } finally { scope.cancel() }
+        } finally {
+            log.detachAppender(app); app.stop(); scope.cancel()
+        }
     }
 
     @Test fun `timed out add cannot commit late resolution`() = runBlocking {

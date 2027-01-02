@@ -138,6 +138,18 @@ class ChaturbateAdapterTest {
     }
 
     @Test
+    fun `channel resolution maps impersonation SecurityException to actionable JRE guidance`() = runTest {
+        val a = adapter(config = ChaturbateConfig(bulkUpdate = false)) { _ ->
+            throw SecurityException("JCE cannot authenticate the provider BC")
+        }
+        val e = assertFailsWith<IllegalStateException> { a.channels.resolve("alice") }
+        assertTrue(e.message.orEmpty().contains("JCE cannot authenticate the provider BC"))
+        assertTrue(e.message.orEmpty().contains("OpenJDK/Temurin 17"))
+        assertTrue(e.message.orEmpty().contains("Oracle JRE"))
+        a.close()
+    }
+
+    @Test
     fun `channel resolver uses context without depending on bulk onlinerooms`() = runTest {
         val bulkCalls = AtomicInteger(0)
         val contextCalls = AtomicInteger(0)

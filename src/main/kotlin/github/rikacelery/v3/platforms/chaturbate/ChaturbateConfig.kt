@@ -143,7 +143,7 @@ data class ChaturbateConfig(
             return try {
                 fromJson(Json.parseToJsonElement(file.readText()).jsonObject)
             } catch (e: Exception) {
-                logger.warn("Failed to load chaturbate config from {}: {}", path, e.javaClass.simpleName)
+                logger.warn("Failed to load chaturbate config from {}: {}", path, e.javaClass.simpleName, e)
                 ChaturbateConfig()
             }
         }

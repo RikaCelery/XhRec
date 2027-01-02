@@ -52,7 +52,7 @@ object PredictionEngine {
                 try {
                     withContext(Dispatchers.IO) { trainAll() }
                 } catch (e: Exception) {
-                    logger.warn("ML train failed: {}", e.message)
+                    logger.warn("ML train failed: {}", e.message, e)
                 }
                 delay(trainIntervalMs)
             }

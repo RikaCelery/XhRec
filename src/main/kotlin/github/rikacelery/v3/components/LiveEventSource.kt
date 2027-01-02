@@ -160,7 +160,7 @@ class LiveEventSource(
                                 connected = false
                                 consecutiveFailures++
                                 if (!reportedFailure) {
-                                    logger.warn("platform={} scope=liveEvents event=attachment_failed rooms={} attempt={} errorClass={}", platform, group.size, consecutiveFailures, LogSafe.errorClass(e))
+                                    logger.warn("platform={} scope=liveEvents event=attachment_failed rooms={} attempt={} errorClass={}", platform, group.size, consecutiveFailures, LogSafe.errorClass(e), e)
                                     reportedFailure = true
                                 } else {
                                     logger.debug("platform={} scope=liveEvents event=attachment_failed rooms={} attempt={} errorClass={} backoffMs={}", platform, group.size, consecutiveFailures, LogSafe.errorClass(e), backoff.inWholeMilliseconds)

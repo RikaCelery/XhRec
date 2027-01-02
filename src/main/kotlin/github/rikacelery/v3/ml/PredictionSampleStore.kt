@@ -110,7 +110,7 @@ object PredictionSampleStore {
             }
             logger.info("Loaded {} schedule ML samples from {}", scheduleSamples.size, f.absolutePath)
         } catch (e: Exception) {
-            logger.warn("Failed to load schedule samples: {}", e.message)
+            logger.warn("Failed to load schedule samples: {}", e.message, e)
         }
     }
 
@@ -127,7 +127,7 @@ object PredictionSampleStore {
                 tmp.delete()
             }
         } catch (e: Exception) {
-            logger.warn("Failed to persist schedule samples: {}", e.message)
+            logger.warn("Failed to persist schedule samples: {}", e.message, e)
         }
     }
 }
