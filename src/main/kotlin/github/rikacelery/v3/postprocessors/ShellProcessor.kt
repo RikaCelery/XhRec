@@ -19,16 +19,21 @@ class ShellProcessor(
 
     override suspend fun process(input: File, ctx: ProcessorCtx): List<File> {
         val cmd = command.map { substitute(it, ctx, input) }
-        logger.debug("run: {}", cmd.joinToString(" "))
+        val program = cmd.firstOrNull()?.substringAfterLast('/') ?: "-"
+        // Never log the substituted command, arguments, stdin or stdout/stderr: custom processors
+        // may pass tokens/URLs and tools may echo credentials. Only counts and exit code are safe.
+        logger.debug("scope=postprocessor scope=shell event=start program={} argCount={}", program, (cmd.size - 1).coerceAtLeast(0))
         val p = withContext(Dispatchers.IO) { ProcessBuilder(cmd).start() }
 
-        val (exitCode, lastLine) = coroutineScope {
+        val (exitCode, lastLine, outputLines) = coroutineScope {
             var outputLine: String? = null
+            var stdoutLines = 0
+            var stderrLines = 0
             val stdoutJob = async(Dispatchers.IO) {
                 p.inputStream.bufferedReader().use { r ->
                     while (true) {
                         val line = r.readLine() ?: break
-                        logger.info("[stdout] {}", line)
+                        stdoutLines++
                         outputLine = line
                     }
                 }
@@ -37,26 +42,30 @@ class ShellProcessor(
                 p.errorStream.bufferedReader().use { r ->
                     while (true) {
                         val line = r.readLine() ?: break
-                        logger.info("[stderr] {}", line)
+                        stderrLines++
                     }
                 }
             }
             val exitJob = async(Dispatchers.IO) { p.waitFor() }
             stdoutJob.await()
             stderrJob.await()
-            Pair(exitJob.await(), outputLine)
+            Triple(exitJob.await(), outputLine, stdoutLines to stderrLines)
         }
+        logger.debug("scope=postprocessor scope=shell event=exit program={} exitCode={} stdoutLines={} stderrLines={}", program, exitCode, outputLines.first, outputLines.second)
 
         if (exitCode == 0) {
             if (noreturn) return listOf(input)
             val outputLine = lastLine ?: throw IllegalStateException("No output from shell command")
             val outputFile = File(outputLine)
-            if (!outputFile.exists()) throw IllegalStateException("Output file not found: $outputFile")
+            if (!outputFile.exists()) throw IllegalStateException("Output file not found")
             if (removeInput) withContext(Dispatchers.IO) { input.delete() }
             return listOf(outputFile)
         } else {
-            if (noreturn) return listOf(input)
-            throw RuntimeException("Shell command failed: ${cmd.joinToString(" ")}")
+            if (noreturn) {
+                logger.warn("scope=postprocessor scope=shell event=failed program={} exitCode={} fileKept=true", program, exitCode)
+                return listOf(input)
+            }
+            throw RuntimeException("Shell command failed: program=$program exitCode=$exitCode")
         }
     }
 

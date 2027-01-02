@@ -725,7 +725,9 @@ curl -skN "https://localhost:8090/debug/stream?types=request,data" | jq -c '.'
 
 ### 日志脱敏
 
-敏感信息默认脱敏；`rooms.json` 的 `mask` 记录开关。静态模式（token、cookie、认证参数、代理地址）替换为 `***`。动态字符串（模型名、用户名、房间 id）启动时注册并在本次会话内替换为稳定 hash；房间 id 与模型名使用同一 hash，因此 `roomId=` 与包含模型 id 的 URL 仍可关联而不暴露身份；其他位置的裸数字保持不变。可在 WebUI 用眼睛图标切换，或用 API：
+敏感信息默认脱敏；`rooms.json` 的 `mask` 记录显示开关。**生产应保持脱敏开启。** 开启时，完整 `Cookie:` 头（任意名称/数量的每个 `name=value` pair；无 `=` 的 raw 值 fail-closed 遮到行/字段边界）、引号形式 `cookie=...`、`Set-Cookie`、带引号或普通 `Authorization`/`Proxy-Authorization`、`aclAuth`/`pkey`、token/modelToken/csrfToken/csrfTimestamp/session id、连字符认证头（`X-Api-Key`、`X-Auth-Token`、`X-CSRF-Token`、`X-Session-Token`、`X-Access-Token`）以及 AWS/Google/CDN 签名族（`X-Amz-*`、`X-Goog-*`、`Key-Pair-Id`、`Policy`、`Credential`、`Signature`、`Security-Token`）都替换为 `***`。JSON/对象形式允许带引号 key（`{"token":"...","next":"kept"}`），只遮 value，闭合引号、后续 key 与 `nextField=...` 字段保留。动态字符串（模型名、用户名、房间 id）启动时注册并替换为稳定 hash；房间 id 与模型名使用同一 hash，因此 `roomId=` 与包含模型 id 的 URL 仍可关联而不暴露身份；其他位置的裸数字保持不变。Throwable 栈与 HTTP wire/TRACE 遵循同一开关，但开启时更严格：完整 URL 折叠为 `<url>`，并遮盖已注册模型/账号名称与 room id，异常类和栈帧保留。
+
+**`mask=false` 是有意关闭脱敏并保留原文**：普通消息、throwable 栈、Actor/Writer 错误日志及 ClientManager TRACE/wire 都原样输出。该模式可能暴露 cookie、token、CSRF 值、签名 URL 与已注册身份，仅用于受控本地调试；不要在不可信或共享日志汇上运行。可在 WebUI 用眼睛图标切换显示脱敏，或用 API：
 
 ```shell
 curl -k https://localhost:8090/mask/status
@@ -743,11 +745,48 @@ curl -sk -X POST -d "level=TRACE" https://localhost:8090/log/level
 
 非法等级返回 HTTP 400。设置持久化到 `rooms.json` 并跨重启保留；`logback.xml` 中固定的第三方 logger 保持各自等级。
 
+日志统一使用稳定 `key=value` 字段（如 `roomId=… platform=… scope=scheduler
+state=Armed->Preparing reason=… attempt=…`）；`roomId`/模型名仍经过生产脱敏转换器。等级语义：
+
+- **ERROR** — 需要人工介入或可能损失数据/正确性：文件打开/写入/关闭/移动失败、后处理丢失
+  `FileReady`、Actor 未捕获异常、启动/账本损坏。
+- **WARN** — 降级但范围有限或可自愈：某操作永久失败或重试耗尽、单个后处理失败且原文件保留、
+  附件移动失败、首次/持续性的状态轮询、WebSocket、订阅、下载或支付 needs_review 失败。重复
+  失败限频：首次 WARN，后续 DEBUG 带次数/backoff；恢复 INFO。空/小文件清理为 DEBUG，不是
+  WARN/ERROR。
+- **INFO** — 默认运维时间线：服务启停、配置/控制审计（`action=activate/deactivate/set_*`）、
+  房间观测 tuple 变化（`state`、`accessKind`、`episode`）、Scheduler 可见状态迁移
+  （`Armed/Preparing/Recording/Stopping/Failed`，去重避免重复 tick/重试 flap 刷屏）、每 session
+  开始/结束/首段/旋转/缺口摘要、文件打开/关闭摘要、后处理每文件开始/完成摘要、WS 连接/恢复与
+  支付/人工操作审计。
+- **DEBUG** — 单房间/单次尝试排障细节：重试/backoff/计划重试、每处理器耗时、重复状态 flap、
+  迟到附件丢弃、脱敏文件路径。
+- **TRACE** — 仅短时深水区诊断（脱敏 HTTP 客户端消息、FSM 快照、逐数据 trace）；不要常驻生产。
+
+所有新 logger 都是普通 SLF4J/Logback logger，受 root `/log/level`（以及启动时
+`rooms.json.logLevel`）控制；固定嘈杂第三方 logger 独立保持 OFF。新结构化
+模板不包含原始 cookie、CSRF 值/时间戳、Authorization、token、签名 URL、请求/响应体或原始聊天
+事件。URL 与异常/HTTP/probe/wire 消息只保留安全 reason/type；Shell 后处理只记程序名、参数
+个数、输出行数与退出码，不记替换后的命令或 stdout/stderr 内容。脱敏开启时，生产转换器遮盖
+完整 Cookie 头及所有签名 query/header 族；throwable 栈与 HTTP wire 消息额外隐藏完整 URL 与
+已注册动态身份。脱敏关闭时这些日志路径按设计保留原文（含 throwable 消息与 HTTP wire/TRACE），
+仅用于受控调试。
+
 ### 排查卡住的录制
 
 1. 查看 `GET /api/v2/status`（或控制台）：`state` 应为 `Recording`、`status` 为 `LIVE`、`error` 为空，XHamsterLive 的 `payment` 不应为 `needs_review`。`payment.reasonCode` 为 `rate_above_cap`、`daily_budget_spent`、`insufficient_balance`、`insufficient_available`、`free_join_pending` 或 `same_episode_purchase_blocked` 时，房间是在等待策略/预算/余额或新场，不是简单卡死。
 2. `GET /diagnose` 列出存活组件与支付健康；`GET /diagnose?actor=WriterComponent` 查看打开文件与已写字节；`/debug/stream?types=request,data` 跟踪某房间的请求与下载。
-3. 日志：在 `logs/xhrec.log` 中按房间 id 查找当前 session/scheduler 信息。`RoomSession.error` 是安全摘要；详细状态在调度器/会话诊断与指标中，已不再有 1.x 的日志类名。
+3. 日志：在 `logs/xhrec.log` 按 `roomId=` 或 `platform=` 搜索：`scope=observation` 看
+   LIVE/accessKind/episode tuple；`scope=scheduler` 看 `Armed/Preparing/Recording/Stopping/Failed`
+   及 reason/attempt（如 `state=Armed->Preparing`、`state=Preparing->Recording`、
+   `state=Recording->Stopping reason=UserStop`）；`scope=session` 每 session 一条 start/end、
+   一次 `event=first_segment`、`event=rotate reason=NewInit|SizeLimit|TimeLimit`，首个
+   `event=segment_gap` 为 WARN 并带 count；`scope=downloader` 有 `event=retry` DEBUG、
+   `event=expired` WARN 与限频 `event=fetch_failed`；`scope=postprocessor` 每文件 start/done
+   INFO、处理器 DEBUG、文件/处理器失败 WARN（`fileKept=true`）；`scope=writer` 有
+   `event=file_open|file_close`，带 `fileKey=generation/ordinal`、bytes、duration。若 INFO 下
+   没有该房间的 scheduler/session 行，请在复现期间把 `/log/level` 调到 DEBUG，之后恢复 INFO；
+   Netty/Ktor 内部 logger 仍保持 OFF。
 4. 指标：`GET /metrics` 提供如 `xhrec_segments_skipped_total`、`xhrec_segment_missing_total`、`xhrec_bytes_write_total`、`xhrec_room_armed`、`xhrec_recording` 以及房间/会话/Actor 系列。完整集合以 `MetricComponent.kt` 为准；Grafana 示例见 `grafana-push-dashboard.py`、`grafana-xhrec-dashboard.json`。
 5. `/diagnose` 的 `payments.healthy=false` 表示 `payments.json` 损坏后账本已 fail-closed。请恢复备份或按审计流程处理；不要通过删除文件来“清零”。
 

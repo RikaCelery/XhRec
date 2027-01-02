@@ -185,7 +185,7 @@ object ClientManager {
             logger = object : Logger {
                 override fun log(message: String) {
                     if (this@ClientManager.logger.isTraceEnabled)
-                        this@ClientManager.logger.trace(message.replace("\n", " "))
+                        this@ClientManager.logger.trace("http-client {}", MaskingMessageConverter.maskForSensitiveOutput(message.replace("\n", " ")))
                 }
             }
             level = LogLevel.INFO
@@ -412,7 +412,7 @@ object ClientManager {
     fun removeRoomClients(roomId: Long) {
         listOf("m3u8", "master", "preconfig").forEach { kind ->
             val key = "${kind}_$roomId"
-            if (leases.keys.any { it.key == key }) logger.info("roomId={} released legacy per-room client kind={}", roomId, kind)
+            if (leases.keys.any { it.key == key }) logger.debug("roomId={} released legacy per-room client kind={}", roomId, kind)
             removeClient(key)
         }
     }

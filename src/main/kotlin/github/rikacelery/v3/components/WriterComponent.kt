@@ -14,6 +14,8 @@ import github.rikacelery.v3.data.DataChannelMsg
 import github.rikacelery.v3.events.FileReady
 import github.rikacelery.v3.events.WriterFatal
 import github.rikacelery.v3.hooks.WriterHook
+import github.rikacelery.v3.utils.LogSafe
+import github.rikacelery.v3.utils.MaskingMessageConverter
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
@@ -78,13 +80,13 @@ data class ActiveFile(
             try {
                 fos.close()
             } catch (e: Exception) {
-                log.error("roomId=$roomId failed to close fos: ${e.message}", e)
+                log.error("roomId={} platform=- scope=writer event=close_stream_failed stream=media errorClass={}", roomId, LogSafe.errorClass(e))
             }
             for ((extension, stream) in attachmentStreams) {
                 try {
                     stream.close()
                 } catch (e: Exception) {
-                    log.error("roomId=$roomId failed to close attachment {}: {}", extension, e.message)
+                    log.error("roomId={} platform=- scope=writer event=close_stream_failed stream=attachment extension={} errorClass={}", roomId, extension, LogSafe.errorClass(e))
                 }
             }
         }
@@ -130,7 +132,7 @@ class WriterComponent(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        logger.error("roomId={} failed to write attachment .{}: {}", attachment.roomId, attachment.extension, e.message)
+                        logger.error("roomId={} platform=- scope=writer event=attachment_write_failed extension={} errorClass={}", attachment.roomId, attachment.extension, LogSafe.errorClass(e))
                     }
                 }
             }
@@ -172,12 +174,16 @@ class WriterComponent(
     }
 
     private suspend fun recordAttachment(attachment: RecordingAttachment) {
-        val active = files[attachment.roomId] ?: return
+        val active = files[attachment.roomId]
+        if (active == null) {
+            logger.debug("roomId={} platform=- scope=writer event=attachment_dropped extension={} bytes={} reason=file_missing", attachment.roomId, attachment.extension, attachment.bytes.size)
+            return
+        }
         val written = withContext(ioDispatcher) {
             active.writeAttachment(attachment.extension, attachment.bytes)
         }
         if (!written) {
-            logger.trace("roomId={} attachment .{} arrived after the file was closed", attachment.roomId, attachment.extension)
+            logger.debug("roomId={} platform=- scope=writer event=attachment_dropped extension={} bytes={} reason=file_closed", attachment.roomId, attachment.extension, attachment.bytes.size)
         }
     }
 
@@ -235,7 +241,7 @@ class WriterComponent(
     private suspend fun handleStreamStart(msg: StreamStart) {
         val existing = files.remove(msg.roomId)
         if (existing != null) {
-            logger.info("roomId=${msg.roomId} duplicate StreamStart, closing existing file")
+            logger.warn("roomId={} platform=- scope=writer event=duplicate_stream_start action=close_existing reason=NewInit", msg.roomId)
             closeActiveFile(existing, EndReason.NewInit)
         }
 
@@ -258,9 +264,14 @@ class WriterComponent(
                     roomId = msg.roomId, roomName = msg.roomName, startTime = msg.startTime, quality = msg.quality, key = msg.fileKey
                 )
             }
-            logger.info("Opened file: $path")
+            val fileKey = msg.fileKey
+            logger.info(
+                "roomId={} platform=- scope=writer event=file_open fileKey={}/{} extension={} quality={}",
+                msg.roomId, fileKey?.session?.generation ?: "-", fileKey?.ordinal ?: "-", msg.extension, msg.quality
+            )
+            logger.debug("roomId={} scope=writer event=file_open path={}", msg.roomId, MaskingMessageConverter.maskPath(path))
         } catch (e: Exception) {
-            logger.error("roomId=${msg.roomId} failed to open file: ${e.message}", e)
+            logger.error("roomId={} platform=- scope=writer event=file_open_failed fileKey={}/{} errorClass={}", msg.roomId, msg.fileKey?.session?.generation ?: "-", msg.fileKey?.ordinal ?: "-", LogSafe.errorClass(e), e)
             files.remove(msg.roomId)?.let { runCatching { it.closeStreams() }.onFailure(e::addSuppressed) }
             throw e
         }
@@ -277,10 +288,10 @@ class WriterComponent(
                 // The bytes belong to a cut that has already closed this file. The data channel is
                 // ordered, so this should not happen; dropping them beats reporting a component
                 // failure that would disarm the room.
-                logger.warn("roomId={} {} bytes arrived after the file was closed", msg.roomId, data.size)
+                logger.debug("roomId={} platform=- scope=writer event=late_bytes bytes={} fileKey={}/{} reason=file_closed", msg.roomId, data.size, msg.fileKey?.session?.generation ?: "-", msg.fileKey?.ordinal ?: "-")
             }
         } catch (e: Exception) {
-            logger.error("roomId=${msg.roomId} failed to write data: ${e.message}", e)
+            logger.error("roomId={} platform=- scope=writer event=file_write_failed fileKey={}/{} errorClass={}", msg.roomId, msg.fileKey?.session?.generation ?: "-", msg.fileKey?.ordinal ?: "-", LogSafe.errorClass(e), e)
             files.remove(msg.roomId)?.let { runCatching { it.closeStreams() }.onFailure(e::addSuppressed) }
             msg.fileKey?.let { failedFiles[msg.roomId] = it }
             throw e
@@ -296,7 +307,7 @@ class WriterComponent(
         withContext(ioDispatcher + NonCancellable) {
             try {
                 if (active.bytesWritten == 0L || active.bytesWritten < minOutputBytes) {
-                    logger.info("Closed file: ${active.file.absolutePath}, reason=$reason (empty)")
+                    logger.debug("roomId={} platform=- scope=writer event=file_discard fileKey={}/{} reason={} bytes={} discarded=empty", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", reason.name, active.bytesWritten)
                     active.dispose()
                     return@withContext
                 }
@@ -313,7 +324,7 @@ class WriterComponent(
                     Files.move(active.file.toPath(), finalFile.toPath())
                     true
                 } catch (e: Exception) {
-                    logger.error("Failed to move {} to {}: {}", active.file.absolutePath, finalFile.absolutePath, e.message)
+                    logger.error("roomId={} platform=- scope=writer event=file_move_failed fileKey={}/{} errorClass={} reason={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", LogSafe.errorClass(e), reason.name)
                     false
                 }
                 if (!moved) {
@@ -330,7 +341,7 @@ class WriterComponent(
                         File(finalFile.absolutePath + "." + extension).delete()
                         File(active.file.absolutePath + "." + extension).delete()
                     }
-                    logger.info("Remove empty file: ${finalFile.absolutePath}, reason=$reason")
+                    logger.debug("roomId={} platform=- scope=writer event=file_discard fileKey={}/{} reason={} discarded=empty", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", reason.name)
                     return@withContext
                 }
 
@@ -342,7 +353,7 @@ class WriterComponent(
                         Files.move(source.toPath(), destination.toPath())
                         if (destination.length() == 0L) destination.delete()
                     } catch (e: Exception) {
-                        logger.warn("Failed to move attachment {}: {}", source.absolutePath, e.message)
+                        logger.warn("roomId={} platform=- scope=writer event=attachment_move_failed fileKey={}/{} extension={} errorClass={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", extension, LogSafe.errorClass(e))
                     }
                 }
 
@@ -350,9 +361,14 @@ class WriterComponent(
                 val ready = FileReady(active.roomId, finalFile, reason, active.roomName, active.startTime.toEpochMilli(), endTime.toEpochMilli(), durationMs, active.quality)
                 output?.send(ready)
                 eventBus.publish(ready)
-                logger.info("Closed file: ${finalFile.absolutePath}, reason=$reason")
+                logger.info(
+                    "roomId={} platform=- scope=writer event=file_close fileKey={}/{} reason={} bytes={} durationMs={} attachments={}",
+                    active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", reason.name,
+                    active.bytesWritten, durationMs, active.attachmentExtensions().joinToString(",").ifEmpty { "-" }
+                )
+                logger.debug("roomId={} scope=writer event=file_close path={}", active.roomId, MaskingMessageConverter.maskPath(finalFile.absolutePath))
             } catch (e: Exception) {
-                logger.error("roomId=${active.roomId} failed to close file: ${e.message}", e)
+                logger.error("roomId={} platform=- scope=writer event=file_close_failed fileKey={}/{} errorClass={}", active.roomId, active.key?.session?.generation ?: "-", active.key?.ordinal ?: "-", LogSafe.errorClass(e), e)
                 active.closeStreams()
                 throw e
             }

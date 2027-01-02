@@ -5,6 +5,9 @@ import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.payments.*
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.utils.LogChange
+import github.rikacelery.v3.utils.LogSafe
+import github.rikacelery.v3.utils.StateChangeTracker
 import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +45,7 @@ class SchedulerComponent(
 ) : Actor<Any>("SchedulerComponent", events, parent) {
     private val views = ConcurrentHashMap<Long, RoomSession>()
     private val entries = mutableMapOf<Long, Entry>()
+    private val stateTracker = StateChangeTracker()
     private val prepJob = SupervisorJob(scope.coroutineContext[Job])
     private val prepScope = CoroutineScope(scope.coroutineContext + prepJob)
     private val sessionJob = SupervisorJob(scope.coroutineContext[Job])
@@ -95,11 +99,34 @@ class SchedulerComponent(
 
     private fun state(entry: Entry, state: SchedulerState, error: String? = null) {
         val room = entry.room
+        val platformName = room.channel.key.platform.value
+        val previous = views[room.id]
         val status = entry.observation?.state ?: LiveState.UNKNOWN
         val displayedQuality = entry.effectiveQuality ?: room.settings.quality
+        val oldState = previous?.state?.name ?: "None"
+        val safeReason = LogSafe.reason(error)
+        val accessKind = entry.observation?.accessKind ?: "-"
+        val episode = entry.observation?.episode?.occurrence ?: "-"
+        val transition = "$oldState->${state.name}|reason=$safeReason|accessKind=$accessKind|episode=$episode"
+        val tuple = "$transition|status=${status.name}|quality=$displayedQuality|armed=${room.armed}"
+        if (previous != null || state !in setOf(SchedulerState.Armed, SchedulerState.Disabled)) {
+            when (val change = stateTracker.next("scheduler:${room.id}", tuple, transition)) {
+                is LogChange.First -> logger.info(
+                    "roomId={} platform={} scope=scheduler state={}->{} reason={} accessKind={} episode={} quality={} armed={} attempt={}",
+                    room.id, platformName, oldState, state.name, safeReason, accessKind, episode, displayedQuality, room.armed, entry.attempt
+                )
+                is LogChange.Repeat -> logger.debug(
+                    "roomId={} platform={} scope=scheduler event=state_repeat state={}->{} reason={} repeat={} attempt={}",
+                    room.id, platformName, oldState, state.name, safeReason, change.count, entry.attempt
+                )
+                LogChange.None -> Unit
+            }
+        } else {
+            stateTracker.next("scheduler:${room.id}", tuple, transition)
+        }
         views[room.id] = RoomSession(room.id, state, status, displayedQuality, entry.precision, error, entry.observation?.accessKind, payments?.viewFor(room))
         RoomStateRegistry.update(room.id) {
-            platform = room.channel.key.platform.value
+            platform = platformName
             this.status = status.name
             quality = displayedQuality
             armed = room.armed
@@ -108,6 +135,14 @@ class SchedulerComponent(
             sessionState = state.name
             hintCode = error
         }
+    }
+
+    private fun warnPermanentFailure(entry: Entry, reason: String?, event: String = "permanent_failure") {
+        val room = entry.room
+        logger.warn(
+            "roomId={} platform={} scope=scheduler event={} reason={} retryable=false attempt={} accessKind={}",
+            room.id, room.channel.key.platform.value, event, LogSafe.reason(reason), entry.attempt, entry.observation?.accessKind ?: "-"
+        )
     }
 
     private fun eligible(entry: Entry): Boolean {
@@ -175,6 +210,11 @@ class SchedulerComponent(
                 }
                 val retry = e is DeferredPreparation || e is TimeoutCancellationException ||
                     e is java.io.IOException || e is DriverError.Temporary || e is DriverError.Expired
+                val safe = LogSafe.reason(e)
+                logger.debug(
+                    "roomId={} platform={} scope=scheduler event=prepare_failed attempt={} errorClass={} retryable={} reason={}",
+                    room.id, room.channel.key.platform.value, attempt, LogSafe.errorClass(e), retry, safe
+                )
                 tell(Failed(room.id, attempt, e.message ?: e.javaClass.simpleName, retry))
             }
         }
@@ -220,6 +260,10 @@ class SchedulerComponent(
                 resolved?.let { release(it) }
                 if (e is CancellationException && !isActive) return@launch
                 if (e !is Exception) throw e
+                logger.debug(
+                    "roomId={} platform={} scope=scheduler event=quality_probe_failed attempt={} errorClass={} reason={}",
+                    room.id, room.channel.key.platform.value, attempt, LogSafe.errorClass(e), LogSafe.reason(e)
+                )
                 tell(Failed(room.id, attempt, e.message ?: e.javaClass.simpleName, reconfigure = true))
             }
         }
@@ -419,12 +463,14 @@ class SchedulerComponent(
                     (entry.observation?.episode != null && msg.source.timeline != null &&
                         msg.source.timeline.episode != entry.observation?.episode)) {
                     state(entry, SchedulerState.Failed, "Foreign timeline")
+                    warnPermanentFailure(entry, "foreign_timeline")
                     release(msg.source)
                     return
                 }
                 val result = CapabilityNegotiator.negotiate(msg.source, writer, room.settings.requirements)
                 if (result is NegotiationResult.Rejected) {
                     state(entry, SchedulerState.Failed, result.missing.joinToString())
+                    warnPermanentFailure(entry, "capability_negotiation_rejected")
                     release(msg.source)
                     return
                 }
@@ -432,6 +478,7 @@ class SchedulerComponent(
                 val checkpoint = entry.checkpoint
                 if (checkpoint != null && !caps.exactResume && room.settings.requirements.requireResume) {
                     state(entry, SchedulerState.Failed, "Cannot verify resume")
+                    warnPermanentFailure(entry, "resume_not_verifiable")
                     release(msg.source)
                     return
                 }
@@ -470,6 +517,7 @@ class SchedulerComponent(
                     } else {
                         state(entry, SchedulerState.Failed, msg.reason)
                         if (msg.retry) scheduleRetry(entry)
+                        else warnPermanentFailure(entry, msg.reason)
                     }
                 }
             }
@@ -526,10 +574,13 @@ class SchedulerComponent(
                         state(entry, SchedulerState.Failed, result.failure)
                         // Disk-full and other writer failures are environmental and recoverable.
                         // Keep trying while the room is still armed and live; stop when it is not.
-                        if (eligible(entry)) scheduleRetry(entry)
+                        if (eligible(entry)) scheduleRetry(entry) else warnPermanentFailure(entry, result.failure ?: "writer_error")
                     }
                     paymentStop != null -> {
                         state(entry, SchedulerState.Armed, paymentStop)
+                        if (paymentStop.startsWith("needs_review")) {
+                            logger.warn("roomId={} platform={} scope=scheduler event=payment_needs_review reason={}", id, entry.room.channel.key.platform.value, LogSafe.reason(paymentStop))
+                        }
                         if (paymentStop == "daily_budget_spent") schedulePaymentRetry(entry)
                     }
                     !eligible(entry) -> state(entry, if (entry.room.armed) SchedulerState.Armed else SchedulerState.Disabled)
@@ -545,7 +596,7 @@ class SchedulerComponent(
                     }
                     result.failure != null -> {
                         state(entry, SchedulerState.Failed, result.failure)
-                        if (result.retryable) scheduleRetry(entry)
+                        if (result.retryable) scheduleRetry(entry) else warnPermanentFailure(entry, result.failure)
                     }
                     else -> {
                         state(entry, SchedulerState.Armed)
@@ -582,6 +633,11 @@ class SchedulerComponent(
     }
 
     private fun scheduleRetry(entry: Entry) {
+        logger.debug(
+            "roomId={} platform={} scope=scheduler event=retry_scheduled retryKind=preconfig delayMs={} attempt={} reason={}",
+            entry.room.id, entry.room.channel.key.platform.value, tuning.preconfigRetryInterval.inWholeMilliseconds, entry.attempt,
+            LogSafe.reason(views[entry.room.id]?.error)
+        )
         val retry = Retry(entry.room.id, entry.attempt)
         entry.retry?.cancel()
         entry.retry = prepScope.launch {
@@ -591,6 +647,11 @@ class SchedulerComponent(
     }
 
     private fun schedulePaymentRetry(entry: Entry) {
+        logger.debug(
+            "roomId={} platform={} scope=scheduler event=retry_scheduled retryKind=payment delayMs={} attempt={} reason={}",
+            entry.room.id, entry.room.channel.key.platform.value, tuning.paymentRetryInterval.inWholeMilliseconds, entry.attempt,
+            LogSafe.reason(views[entry.room.id]?.error)
+        )
         val retry = PaymentRetry(entry.room.id, entry.attempt)
         entry.retry?.cancel()
         entry.retry = prepScope.launch {
@@ -630,6 +691,7 @@ class SchedulerComponent(
         entries[id]?.meter?.cancel()
         entries.remove(id)
         views.remove(id)
+        stateTracker.clear("scheduler:$id")
         RoomStateRegistry.remove(id)
     }
 }

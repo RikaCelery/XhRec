@@ -6,11 +6,13 @@ import github.rikacelery.v3.core.RoomStateRegistry
 import github.rikacelery.v3.data.*
 import github.rikacelery.v3.events.*
 import github.rikacelery.v3.platform.*
+import github.rikacelery.v3.utils.LogSafe
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
+import org.slf4j.LoggerFactory
 
 private const val INITIALIZATION_CACHE_CAPACITY = 16
 
@@ -45,6 +47,7 @@ class SessionComponent(
     private val batchSize: Int = 8,
     private val clock: kotlin.time.TimeSource = kotlin.time.TimeSource.Monotonic
 ) {
+    private val logger = LoggerFactory.getLogger(SessionComponent::class.java)
     init { require(batchSize > 0) }
 
     class Control {
@@ -85,10 +88,28 @@ class SessionComponent(
         control.limits.compareAndSet(null, room.settings)
         val sameTimelinePrevious = previous?.takeIf { source.timeline != null && it.position?.timeline == source.timeline }
         val output = Output(room, session, source, this, control, capabilities.cut, sameTimelinePrevious)
+        val startedNs = System.nanoTime()
+        val platform = room.channel.key.platform.value
+        val episode = source.timeline?.episode?.occurrence ?: "-"
+        logger.info(
+            "roomId={} platform={} scope=session event=start session={} generation={} quality={} extension={} accessKind={} episode={} resume={}",
+            room.id, platform, session.generation, session.generation,
+            source.quality?.takeIf(String::isNotBlank) ?: room.settings.quality, source.extension,
+            "-", episode, sameTimelinePrevious != null
+        )
+        fun finish(result: SessionResult): SessionResult {
+            logger.info(
+                "roomId={} platform={} scope=session event=end session={} generation={} endReason={} failure={} retryable={} refreshSource={} madeProgress={} durationMs={}",
+                room.id, platform, session.generation, session.generation, result.reason.name,
+                LogSafe.reason(result.failure), result.retryable, result.refreshSource, result.madeProgress,
+                (System.nanoTime() - startedNs) / 1_000_000
+            )
+            return result
+        }
         var failure: Exception? = null
         var reason = EndReason.StreamEnd
         try {
-            control.stopped?.let { return@coroutineScope SessionResult(it, previous) }
+            control.stopped?.let { return@coroutineScope finish(SessionResult(it, previous)) }
             output.open()
             started()
             when (val driver = source.driver) {
@@ -119,7 +140,7 @@ class SessionComponent(
             }
         }
         val error = failure
-        SessionResult(
+        finish(SessionResult(
             reason,
             output.checkpoint ?: sameTimelinePrevious,
             error?.message ?: error?.javaClass?.simpleName,
@@ -128,8 +149,9 @@ class SessionComponent(
             },
             refreshSource = error is DriverError.Expired,
             madeProgress = output.madeProgress
-        )
+        ))
     }
+
 
     private suspend fun continuous(output: Output, driver: ContinuousDriver, control: Control) {
         val reader = withTimeout(tuning.playlistFetchTimeout) { driver.open() }
@@ -292,6 +314,10 @@ class SessionComponent(
         private var bytes = 0L
         private var index = 0
         private val sessionGaps = sameTimelinePrevious?.gaps?.toMutableList() ?: mutableListOf()
+        private val platform = room.channel.key.platform.value
+        private val sessionStartedNs = System.nanoTime()
+        private var firstSegmentLogged = false
+        private var gapCount = 0
         var madeProgress = false
             private set
         var checkpoint: WriteCheckpoint? = null
@@ -399,7 +425,17 @@ class SessionComponent(
                     sizeReached -> EndReason.SizeLimit
                     else -> EndReason.TimeLimit
                 }
-                val next = checkNotNull(ledger).rotate(FileKey(session, ordinal))
+                val currentLedger = checkNotNull(ledger)
+                val oldKey = currentLedger.file
+                val oldBytes = bytes
+                val nextKey = FileKey(session, ordinal)
+                val next = currentLedger.rotate(nextKey)
+                logger.info(
+                    "roomId={} platform={} scope=session event=rotate session={} generation={} reason={} oldFileKey={}/{} newFileKey={}/{} oldBytes={} quality={}",
+                    room.id, platform, session.generation, session.generation, reason.name,
+                    oldKey.session.generation, oldKey.ordinal, nextKey.session.generation, nextKey.ordinal,
+                    oldBytes, source.quality?.takeIf(String::isNotBlank) ?: room.settings.quality
+                )
                 close(reason)
                 open(next)
             }
@@ -425,7 +461,16 @@ class SessionComponent(
             if (init) current.addInitialization(count)
             else check(current.complete(session, sequence, UnitResult.Written(count, position)))
             if (!init) {
+                val wasFirst = !madeProgress
                 madeProgress = true
+                if (wasFirst && !firstSegmentLogged) {
+                    firstSegmentLogged = true
+                    logger.info(
+                        "roomId={} platform={} scope=session event=first_segment session={} generation={} fileOrdinal={} segmentIndex={} bytes={} elapsedMs={} quality={}",
+                        room.id, platform, session.generation, session.generation, current.file.ordinal, index - 1, count,
+                        (System.nanoTime() - sessionStartedNs) / 1_000_000, source.quality?.takeIf(String::isNotBlank) ?: room.settings.quality
+                    )
+                }
                 RoomStateRegistry.update(room.id) { lastProgressAtMs = System.currentTimeMillis() }
             }
         }
@@ -433,6 +478,19 @@ class SessionComponent(
         suspend fun gap(reason: String) {
             val current = checkNotNull(ledger)
             check(current.complete(session, current.nextSequence, UnitResult.Failed(reason)))
+            gapCount++
+            val safe = LogSafe.reason(reason)
+            if (gapCount == 1) {
+                logger.warn(
+                    "roomId={} platform={} scope=session event=segment_gap session={} generation={} nextSequence={} reason={} count={}",
+                    room.id, platform, session.generation, session.generation, current.nextSequence, safe, gapCount
+                )
+            } else {
+                logger.debug(
+                    "roomId={} platform={} scope=session event=segment_gap session={} generation={} nextSequence={} reason={} count={}",
+                    room.id, platform, session.generation, session.generation, current.nextSequence, safe, gapCount
+                )
+            }
             events.publish(SegmentGapDetected(room.id, 1))
         }
 

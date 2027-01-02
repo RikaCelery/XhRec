@@ -11,6 +11,8 @@ import github.rikacelery.v3.postprocessors.MoveProcessor
 import github.rikacelery.v3.payments.*
 import github.rikacelery.v3.utils.CdnSelectorProvider
 import github.rikacelery.v3.utils.PredictionStore
+import github.rikacelery.v3.utils.LogLevels
+import github.rikacelery.v3.utils.SensitiveStringRegistry
 import github.rikacelery.v3.utils.getOptionOrEnv
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -24,13 +26,14 @@ import java.util.ServiceLoader
 
 class RecorderRuntime(
     val registry: PlatformRegistry,
-    config: SystemConfig,
+    private val config: SystemConfig,
     private val scope: CoroutineScope,
     tuning: RuntimeTuning = RuntimeTuning(),
     minOutputBytes: Long = 1024,
     dailyTokenCapOverride: Long? = null,
     paymentsOverride: PaymentCoordinator? = null
 ) {
+    private val logger = LoggerFactory.getLogger(RecorderRuntime::class.java)
     val bus = EventBus()
     val payments: PaymentCoordinator = paymentsOverride ?: PaymentCoordinator(
         PaymentLedger(File(config.configPath).absoluteFile.resolveSibling("payments.json"), dailyTokenCapOverride), bus
@@ -90,6 +93,12 @@ class RecorderRuntime(
             check(component.awaitSubscribed()) { "Startup failed: ${component.name}" }
         }
         predictions.start()
+        val roomCount = try { requests.request<List<Room>>(GetRooms).size } catch (e: CancellationException) { throw e } catch (_: Exception) { -1 }
+        logger.info(
+            "scope=runtime event=started platforms={} rooms={} processors={} httpPort={} tls={} logLevel={} mask={} recoveredPostprocessing={}",
+            registry.ids.joinToString(",") { it.value }, roomCount, processors.processorCount,
+            config.port, config.tls, LogLevels.currentOrDefault(), SensitiveStringRegistry.enabled, recovered.size
+        )
         if (recovered.isNotEmpty()) {
             val rooms = try {
                 requests.request<List<Room>>(GetRooms)
@@ -196,6 +205,8 @@ class RecorderRuntime(
     suspend fun stop() = stopLock.withLock {
         if (stopped) return@withLock
         stopped = true
+        val stopStart = System.nanoTime()
+        logger.info("scope=runtime event=stop_requested activeSessions={}", scheduler.snapshot().count { it.state == SchedulerState.Recording })
         sampling?.cancelAndJoin()
         previews?.cancelAndJoin()
         accountRefresh?.cancelAndJoin()
@@ -209,6 +220,7 @@ class RecorderRuntime(
         PredictionEngine.stop()
         predictions.stop()
         registry.close()
+        logger.info("scope=runtime event=stopped durationMs={}", (System.nanoTime() - stopStart) / 1_000_000)
     }
 }
 

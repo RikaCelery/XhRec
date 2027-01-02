@@ -1157,11 +1157,27 @@ to the console. The root level applies immediately and is persisted in `rooms.js
 ### Log Masking
 
 Sensitive information is masked in log output by default; the `mask` field in `rooms.json` records
-the setting. Static patterns (tokens, cookies, auth parameters, proxy addresses) are replaced with
-`***`. Dynamic strings (model names, usernames, room ids) are registered at startup and replaced
-with stable hashes for the session; room ids use the same hash as the room's model name, so
-`roomId=` and URLs containing a model id remain correlatable without displaying the identity. A
-bare number elsewhere is left untouched. Toggle masking at runtime with the WebUI eye icon or:
+the display setting. **Production should keep masking ON.** With mask ON, complete `Cookie:`
+headers (every `name=value` pair, any cookie name/count; raw values without `=` fail closed to the
+line/field boundary), quoted `cookie=...` forms, `Set-Cookie`, quoted or plain `Authorization`/
+`Proxy-Authorization`, `aclAuth`/`pkey`, token/modelToken/csrfToken/csrfTimestamp/session ids,
+hyphenated auth headers (`X-Api-Key`, `X-Auth-Token`, `X-CSRF-Token`, `X-Session-Token`,
+`X-Access-Token`) and AWS/Google/CDN signature families (`X-Amz-*`, `X-Goog-*`, `Key-Pair-Id`,
+`Policy`, `Credential`, `Signature`, `Security-Token`) become `***`. JSON/object forms with optional
+quoted keys (`{"token":"...","next":"kept"}`) replace only the value; closing quotes, following keys
+and `nextField=...` fields survive. Dynamic strings (model names, usernames, room ids) are
+registered at startup and replaced with stable hashes; room ids use the same hash as the room's
+model name, so `roomId=` and URLs containing a model id remain correlatable without displaying the
+identity. A bare number elsewhere is left untouched. Throwable stacks and HTTP wire/TRACE messages
+use the same enabled switch but are stricter while ON: complete URLs collapse to `<url>` and
+registered model/account names and room ids are masked, while the exception class and stack frames
+remain.
+
+**`mask=false` deliberately disables redaction and preserves the original text** for ordinary
+messages, throwable stacks, Actor/Writer error logs and ClientManager TRACE/wire output. That mode
+can expose cookies, tokens, CSRF values, signed URLs and registered identities and is intended only
+for controlled local debugging; do not run it on an untrusted or shared log sink. Toggle display
+masking at runtime with the WebUI eye icon or:
 
 ```shell
 curl -k https://localhost:8090/mask/status
@@ -1180,6 +1196,39 @@ curl -sk -X POST -d "level=TRACE" https://localhost:8090/log/level
 Invalid levels return HTTP 400. The setting is persisted to `rooms.json` and survives restart; the
 noisy third-party loggers pinned in `logback.xml` keep their own levels.
 
+Log statements use stable `key=value` fields (for example `roomId=… platform=… scope=scheduler
+state=Armed->Preparing reason=… attempt=…`); `roomId`/model names still pass through the normal
+production mask converter. Levels have the following operational meaning:
+
+- **ERROR** — needs human action or risks data loss/correctness: file open/write/close/move
+  failure, lost postprocessor `FileReady`, unhandled actor exception, startup/ledger failure.
+- **WARN** — degraded but limited/expected-to-self-heal failure: an operation failed permanently
+  or exhausted retries, a single postprocessor failed while the original file is kept, attachment
+  move failed, first/ongoing poll, WebSocket, subscription, download or payment needs-review
+  failure. Repeated failures are throttled: first occurrence WARN, further attempts DEBUG with
+  counts/backoff; recovery is INFO. Empty/small file cleanup is DEBUG, not WARN/ERROR.
+- **INFO** — default operational timeline: runtime start/stop, configuration/control audits
+  (`action=activate/deactivate/set_*`), room observation tuple changes (`state`, `accessKind`,
+  `episode`), scheduler state transitions (`Armed/Preparing/Recording/Stopping/Failed`, deduplicated
+  so a repeated tick or retry flap does not spam), session start/end/first segment/rotation/gap
+  summary, file open/close summary, postprocessor file start/done summary, WebSocket connection/
+  recovery and payment/admin audits.
+- **DEBUG** — diagnostic detail for a specific room/attempt: retry/backoff and scheduled retry,
+  per-processor timing, duplicate/retry state flaps, late preview/attachment drops, safe file paths.
+- **TRACE** — short-lived deep diagnostics only (for example redacted HTTP client messages, FSM
+  snapshots, per-data trace); not intended for always-on production use.
+
+Every new logger is a normal SLF4J/Logback logger, so the root `/log/level` setting (or
+`rooms.json.logLevel` on restart) controls all of them; fixed noisy third-party
+loggers stay pinned independently. New structured templates never include raw cookies, CSRF
+values/timestamps, Authorization values, tokens, signed URLs, request/response bodies or raw chat
+events. URLs and exception/HTTP/probe/wire messages are reduced to safe reason codes/types; shell
+postprocessors log only program name, argument count, output line counts and exit code, never the
+substituted command or stdout/stderr content. When masking is ON, the production converter redacts the full Cookie header and all signed-query/
+header families; throwable stacks and HTTP wire messages additionally hide whole URLs and
+registered dynamic identities. When masking is OFF, these log paths preserve raw text by design,
+including throwable messages and HTTP wire/TRACE lines; use only for controlled debugging.
+
 ### Diagnosing a stalled recording
 
 1. Check `GET /api/v2/status` (or the dashboard): `state` should be `Recording`, `status` should be
@@ -1191,9 +1240,17 @@ noisy third-party loggers pinned in `logback.xml` keep their own levels.
 2. `GET /diagnose` lists live components and payment health; `GET /diagnose?actor=WriterComponent`
    shows open files and bytes written. Follow a room's requests and downloads with
    `/debug/stream?types=request,data`.
-3. Logs: look at `logs/xhrec.log` for the room id and its current session/scheduler messages. A
-   changed `RoomSession.error` is a safe summary; detailed state is in the scheduler/session
-   diagnostics and metrics rather than in removed 1.x log class names.
+3. Logs: in `logs/xhrec.log` search by `roomId=` or `platform=` and `scope=observation` for the
+   LIVE/accessKind/episode tuple, `scope=scheduler` for `Armed/Preparing/Recording/Stopping/Failed`
+   with reason and attempt (for example `state=Armed->Preparing`, `state=Preparing->Recording`,
+   `state=Recording->Stopping reason=UserStop`). `scope=session` has one start/end per recording,
+   one `event=first_segment`, `event=rotate reason=NewInit|SizeLimit|TimeLimit`, and the first
+   `event=segment_gap` is WARN with count; `scope=downloader` has `event=retry` DEBUG, `event=expired`
+   WARN and throttled `event=fetch_failed`; `scope=postprocessor` has file start/done INFO,
+   processor DEBUG and file/processor failure WARN (`fileKept=true`); `scope=writer` has
+   `event=file_open|file_close` with `fileKey=generation/ordinal`, bytes and duration. If the level
+   is INFO and no scheduler/session line exists for the room, raise `/log/level` to DEBUG while
+   reproducing, then restore INFO; third-party Netty/Ktor internals remain OFF.
 4. Metrics: `GET /metrics` exposes Prometheus families such as `xhrec_segments_skipped_total`,
    `xhrec_segment_missing_total`, `xhrec_bytes_write_total`, `xhrec_room_armed`,
    `xhrec_recording` and room/session/actor families. The exact set is defined by
