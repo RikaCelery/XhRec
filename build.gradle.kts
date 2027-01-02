@@ -34,7 +34,7 @@ dependencies {
     }
     // Browser TLS/JA3/JA4 + HTTP/2 SETTINGS impersonation.
     implementation("com.github.zhkl0228:impersonator-okhttp:1.12.0")
-    implementation("io.ktor:ktor-client-logging:3.5.2")
+    implementation("io.ktor:ktor-client-logging:3.6.3")
     implementation("io.ktor:ktor-client-websockets:3.5.2")
     implementation("io.ktor:ktor-client-content-negotiation-jvm:3.5.2")
 
